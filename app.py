@@ -1,5 +1,6 @@
 """招聘信息整理最小示例"""
 import os
+import json
 from pathlib import Path
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -23,54 +24,58 @@ client = OpenAI(
 model = os.environ["COURSE_MODEL"]
 
 # ② 任务消息
-task = "请从下面的快递取件信息中提取以下字段：快递编号、快递驿站、收件人、取件码。只依据原文，不补充信息，缺失字段填\"无\"。按如下格式逐行输出，每行一个字段，不要输出额外说明：\ntracking_number:快递编号\nstation:快递驿站\nrecipient:收件人\npickup_code:取件码"
+# V2：在原有四字段基础上新增“工作地点”，并同步更新字段清单、缺失规则与 JSON 示例。
+task = """你是一个招聘信息整理助手。请从用户提供的招聘信息文本中，提取以下 5 个字段：
 
-# 沿用项目1 S1教学编写样例，机构和招聘内容均为虚构。
-# 多条快递取件信息，来自不同驿站
-input_texts = [
-    "【菜鸟驿站】您的快递已到达东华路12号菜鸟驿站。快递编号：SF1023847592，收件人：李华，取件码：6-3-A18。请于3日内凭码取件。",
-    "【丰巢快递柜】您的快递已放入小区南门丰巢柜。快递编号：YT0098765432，收件人：王芳，取件码：8842。请于24小时内取件。",
-    "【菜鸟驿站】您的快递已到达东华路12号菜鸟驿站。快递编号：JD5566778899，收件人：张伟，取件码：3-2-B07。请于3日内凭码取件。",
-    "【丰巢快递柜】您的快递已放入小区南门丰巢柜。快递编号：ZTO3344556677，收件人：刘洋，取件码：6613。请于24小时内取件。",
-    "【丰巢快递柜】您的快递已放入小区南门丰巢柜。快递编号：STO7788990011，收件人：陈静，取件码：2257。请于24小时内取件。",
+1. company   —— 公司/机构名称
+2. position  —— 招聘的岗位名称
+3. education —— 学历要求（如：大专及以上、本科、硕士等）
+4. skills    —— 技能要求（多条用顿号分隔）
+5. location  —— 工作地点
+
+规则：
+- 严格依据原文，不要猜测或补充原文没有的信息
+- 如果某个字段在原文中没有提到，填"未提及"
+- 只输出 JSON，不要输出任何其他文字（不要加解释、不要加 markdown 代码块）
+
+输出格式示例：
+{"company":"青禾数智工作室","position":"数据整理助理","education":"大专及以上","skills":"熟练使用Excel、能够使用Python处理表格数据","location":"深圳市南山区"}"""
+
+# 从终端读取用户输入：按回车提交
+input_text = input("请输入招聘信息（按回车提交）：")
+
+# 空输入检查，避免白白调用一次 API
+if not input_text.strip():
+    raise SystemExit("输入为空，本次不发送请求。请重新运行并输入招聘信息。")
+
+messages = [
+    {"role": "system", "content": task},
+    {"role": "user", "content": input_text},
 ]
 
+# ③ 发送请求并取回 AI 原始输出
+response = client.chat.completions.create(model=model, messages=messages)
+output_text = response.choices[0].message.content
 
-def parse_output(text):
-    """将模型逐行输出解析为字典"""
-    result = {}
-    for line in text.strip().splitlines():
-        if ":" in line:
-            key, value = line.split(":", 1)
-            result[key.strip()] = value.strip()
-    return result
+print("—— AI 原始输出 ——")
+print(output_text)
+print()
 
+# ④ 解析 JSON；AI 偶尔会包一层 ```json，这里做一次容错
+result = None
+try:
+    result = json.loads(output_text)
+except json.JSONDecodeError:
+    cleaned = output_text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        cleaned = "\n".join(lines[1:-1]).strip()
+    result = json.loads(cleaned)
 
-# ③ 逐条发出请求，收集结果
-all_packages = []
-for i, input_text in enumerate(input_texts, 1):
-    messages = [
-        {"role": "system", "content": task},
-        {"role": "user", "content": input_text},
-    ]
-    response = client.chat.completions.create(model=model, messages=messages)
-    output_text = response.choices[0].message.content
-    info = parse_output(output_text)
-    all_packages.append(info)
-    print(f"--- 快递{i} ---")
-    print(output_text)
-    print()
-
-# ④ 按驿站分组汇总
-stations = {}
-for pkg in all_packages:
-    station = pkg.get("station", "未知驿站")
-    stations.setdefault(station, []).append(pkg)
-
-print("=" * 40)
-print("快递驿站分组汇总")
-print("=" * 40)
-for station, packages in stations.items():
-    numbers = "、".join(p.get("tracking_number", "无") for p in packages)
-    print(f"{station}：共{len(packages)}件 — {numbers}")
-print("=" * 40)
+# 逐字段打印，清晰好看
+print("—— 结构化提取结果 ——")
+print(f"公司：{result['company']}")
+print(f"岗位：{result['position']}")
+print(f"学历：{result['education']}")
+print(f"技能：{result['skills']}")
+print(f"工作地点：{result['location']}")
