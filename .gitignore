@@ -12,3 +12,9 @@ __pycache__/
 *$py.class
 .pytest_cache/
 .mypy_cache/
+
+# 快递助手 - 运行时数据库
+packages.db
+
+# 本地 Git（项目自带的二进制，不是仓库的）
+Git/

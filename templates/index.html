@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>快递取件助手</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="container">
+        <!-- 顶部 -->
+        <header>
+            <h1>📦 快递取件助手</h1>
+            <div class="stats">
+                <span class="stat stat-pending">待取 <strong id="pending-count">0</strong></span>
+                <span class="stat stat-completed">已取 <strong id="completed-count">0</strong></span>
+            </div>
+        </header>
+
+        <!-- 提醒条 -->
+        <div id="warnings" class="warnings hidden"></div>
+
+        <!-- 三个入口 Tab -->
+        <section class="entry-section">
+            <nav class="tabs">
+                <button class="tab active" data-tab="image">📸 图片识别</button>
+                <button class="tab" data-tab="ai-sms">📋 AI 短信解析</button>
+                <button class="tab" data-tab="manual">✍️ 手动填写</button>
+            </nav>
+
+            <!-- 入口一：图片识别 -->
+            <div class="tab-pane active" id="tab-image">
+                <div class="upload-area" id="upload-area">
+                    <input type="file" id="image-input" accept="image/*" hidden>
+                    <div class="upload-hint">
+                        <p>🖼️ 点击或拖拽上传快递取件截图</p>
+                        <p class="hint-small">支持快递单照片、取件码截图、驿站屏幕等</p>
+                    </div>
+                    <img id="image-preview" class="preview hidden" alt="预览">
+                </div>
+                <div class="actions">
+                    <button id="btn-recognize" class="btn btn-primary" disabled>🤖 识别图片</button>
+                    <button id="btn-save-image" class="btn btn-success hidden">✅ 识别并入库</button>
+                    <button id="btn-reset-image" class="btn btn-ghost hidden">重新选择</button>
+                </div>
+                <div id="image-result" class="result hidden"></div>
+            </div>
+
+            <!-- 入口二：AI 短信解析 -->
+            <div class="tab-pane" id="tab-ai-sms">
+                <textarea id="sms-input" placeholder="粘贴收到的快递取件短信...&#10;例如：【菜鸟驿站】您的快递已到达东华路12号菜鸟驿站。快递编号：SF1023847592，收件人：李华，取件码：6-3-A18。请于3日内凭码取件。"></textarea>
+                <div class="actions">
+                    <button id="btn-parse-sms" class="btn btn-primary">🔍 解析预览</button>
+                    <button id="btn-save-sms" class="btn btn-success hidden">✅ 保存入库</button>
+                </div>
+                <div id="sms-result" class="result hidden"></div>
+            </div>
+
+            <!-- 入口三：手动填写 -->
+            <div class="tab-pane" id="tab-manual">
+                <div class="form-grid">
+                    <label>
+                        <span class="label-text">快递编号（可选）</span>
+                        <input type="text" id="manual-tracking" placeholder="SF1023847592">
+                    </label>
+                    <label>
+                        <span class="label-text"><span class="required">*</span>快递驿站</span>
+                        <input type="text" id="manual-station" placeholder="东华路12号菜鸟驿站">
+                    </label>
+                    <label>
+                        <span class="label-text"><span class="required">*</span>取件码</span>
+                        <input type="text" id="manual-code" placeholder="6-3-A18">
+                    </label>
+                    <label>
+                        <span class="label-text">收件人（可选）</span>
+                        <input type="text" id="manual-recipient" placeholder="李华">
+                    </label>
+                    <label>
+                        <span class="label-text">取件时限（可选）</span>
+                        <input type="text" id="manual-deadline" placeholder="3日内">
+                    </label>
+                    <label>
+                        <span class="label-text">到件时间（可选）</span>
+                        <input type="datetime-local" id="manual-arrival">
+                    </label>
+                </div>
+                <div class="actions">
+                    <button id="btn-manual-save" class="btn btn-primary">💾 保存</button>
+                </div>
+            </div>
+        </section>
+
+        <!-- 待取件列表（按驿站分组） -->
+        <section class="packages-section">
+            <h2>📍 待取件包裹 <span id="section-pending-count" class="badge">0</span></h2>
+            <div id="packages-list" class="packages-list">
+                <div class="empty">暂无待取件包裹 🎉</div>
+            </div>
+        </section>
+
+        <!-- 已取件历史 -->
+        <section class="completed-section">
+            <details>
+                <summary>📜 已取件历史 <span id="section-completed-count" class="badge">0</span></summary>
+                <div id="completed-list" class="packages-list"></div>
+            </details>
+        </section>
+
+        <footer>
+            <p>数据源：SQLite | AI 解析：<code>COURSE_MODEL</code> | 视觉模型：<code>COURSE_VISION_MODEL</code></p>
+        </footer>
+    </div>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>
