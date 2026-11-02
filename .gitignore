@@ -1,4 +1,4 @@
-# 环境变量
+# 密钥及环境变量
 .env
 
 # 虚拟环境
@@ -6,15 +6,8 @@ venv/
 .venv/
 env/
 
-# Python 缓存
+# Python 缓存文件
 __pycache__/
 *.py[cod]
-*$py.class
+*.egg-info/
 .pytest_cache/
-.mypy_cache/
-
-# 快递助手 - 运行时数据库
-packages.db
-
-# 本地 Git（项目自带的二进制，不是仓库的）
-Git/

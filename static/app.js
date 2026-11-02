@@ -40,27 +40,44 @@ $$(".tab").forEach((tab) => {
 const uploadArea = $("#upload-area");
 const imageInput = $("#image-input");
 const imagePreview = $("#image-preview");
-const btnRecognize = $("#btn-recognize");
-const btnSaveImage = $("#btn-save-image");
 const btnResetImage = $("#btn-reset-image");
 const imageResult = $("#image-result");
 
+// 三种上传方式：点击选择 / 页面任意位置拖拽 / Ctrl+V 粘贴截图
 uploadArea.addEventListener("click", () => imageInput.click());
 
-// 拖拽支持
-uploadArea.addEventListener("dragover", (e) => {
-    e.preventDefault();
-    uploadArea.classList.add("dragging");
+imageInput.addEventListener("change", (e) => {
+    if (e.target.files.length) handleImageFile(e.target.files[0]);
 });
-uploadArea.addEventListener("dragleave", () => uploadArea.classList.remove("dragging"));
-uploadArea.addEventListener("drop", (e) => {
+
+["dragenter", "dragover"].forEach((ev) => {
+    window.addEventListener(ev, (e) => {
+        e.preventDefault();
+        uploadArea.classList.add("dragging");
+    });
+});
+window.addEventListener("dragleave", (e) => {
+    if (!e.relatedTarget) uploadArea.classList.remove("dragging");
+});
+window.addEventListener("drop", (e) => {
     e.preventDefault();
     uploadArea.classList.remove("dragging");
     if (e.dataTransfer.files.length) handleImageFile(e.dataTransfer.files[0]);
 });
 
-imageInput.addEventListener("change", (e) => {
-    if (e.target.files.length) handleImageFile(e.target.files[0]);
+// Ctrl+V 粘贴截图
+window.addEventListener("paste", (e) => {
+    const items = (e.clipboardData || {}).items || [];
+    for (const item of items) {
+        if (item.type.startsWith("image/")) {
+            const file = item.getAsFile();
+            if (file) {
+                e.preventDefault();
+                handleImageFile(file);
+                return;
+            }
+        }
+    }
 });
 
 function handleImageFile(file) {
@@ -69,13 +86,34 @@ function handleImageFile(file) {
         return;
     }
     currentImageFile = file;
-    const url = URL.createObjectURL(file);
-    imagePreview.src = url;
+    imagePreview.src = URL.createObjectURL(file);
     imagePreview.classList.remove("hidden");
-    btnRecognize.disabled = false;
-    btnSaveImage.classList.add("hidden");
     btnResetImage.classList.remove("hidden");
-    imageResult.classList.add("hidden");
+    imageResult.innerHTML = '<div class="field-row">🤖 正在识别并入库…</div>';
+    imageResult.classList.remove("hidden");
+    autoRecognizeAndSave(file);
+}
+
+async function autoRecognizeAndSave(file) {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("save", "true");
+
+    try {
+        const res = await fetch("/api/recognize-image", { method: "POST", body: fd });
+        const json = await res.json();
+        if (json.success) {
+            const pkg = json.data.package;
+            renderParsedResult(json.data.parsed, json.data.missing_fields, "image");
+            toast(`✅ 已自动入库：${pkg.station} · ${pkg.pickup_code}`);
+            refreshPackages();
+        } else {
+            imageResult.innerHTML = `<div class="missing-tag">⚠️ ${json.message}</div>`;
+            toast(json.message, "error");
+        }
+    } catch (e) {
+        toast("识别失败：" + e.message, "error");
+    }
 }
 
 btnResetImage.addEventListener("click", (e) => {
@@ -84,61 +122,8 @@ btnResetImage.addEventListener("click", (e) => {
     imageInput.value = "";
     imagePreview.src = "";
     imagePreview.classList.add("hidden");
-    btnRecognize.disabled = true;
-    btnSaveImage.classList.add("hidden");
     btnResetImage.classList.add("hidden");
     imageResult.classList.add("hidden");
-});
-
-btnRecognize.addEventListener("click", async () => {
-    if (!currentImageFile) return;
-    btnRecognize.classList.add("loading");
-
-    const fd = new FormData();
-    fd.append("file", currentImageFile);
-
-    try {
-        const res = await fetch("/api/recognize-image", { method: "POST", body: fd });
-        const json = await res.json();
-        if (json.success) {
-            renderParsedResult(json.data.parsed, json.data.missing_fields, "image");
-            btnSaveImage.classList.remove("hidden");
-            toast("识别成功！");
-        } else {
-            toast(json.message, "error");
-        }
-    } catch (e) {
-        toast("识别失败：" + e.message, "error");
-    } finally {
-        btnRecognize.classList.remove("loading");
-    }
-});
-
-btnSaveImage.addEventListener("click", async () => {
-    if (!currentImageFile) return;
-    btnSaveImage.classList.add("loading");
-
-    const fd = new FormData();
-    fd.append("file", currentImageFile);
-    fd.append("save", "true");
-
-    try {
-        const res = await fetch("/api/recognize-image", { method: "POST", body: fd });
-        const json = await res.json();
-        if (json.success) {
-            toast("✅ 已入库", "success");
-            btnResetImage.click();
-            btnRecognize.disabled = true;
-            btnSaveImage.classList.add("hidden");
-            refreshPackages();
-        } else {
-            toast(json.message, "error");
-        }
-    } catch (e) {
-        toast("保存失败：" + e.message, "error");
-    } finally {
-        btnSaveImage.classList.remove("loading");
-    }
 });
 
 // ═══════════════════════════════════════════════════════════════

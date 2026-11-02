@@ -33,14 +33,12 @@
                 <div class="upload-area" id="upload-area">
                     <input type="file" id="image-input" accept="image/*" hidden>
                     <div class="upload-hint">
-                        <p>🖼️ 点击或拖拽上传快递取件截图</p>
-                        <p class="hint-small">支持快递单照片、取件码截图、驿站屏幕等</p>
+                        <p>🖼️ 点击、拖到页面任意位置，或按 Ctrl+V 粘贴截图</p>
+                        <p class="hint-small">上传后自动识别并入库，无需再点按钮</p>
                     </div>
                     <img id="image-preview" class="preview hidden" alt="预览">
                 </div>
                 <div class="actions">
-                    <button id="btn-recognize" class="btn btn-primary" disabled>🤖 识别图片</button>
-                    <button id="btn-save-image" class="btn btn-success hidden">✅ 识别并入库</button>
                     <button id="btn-reset-image" class="btn btn-ghost hidden">重新选择</button>
                 </div>
                 <div id="image-result" class="result hidden"></div>
