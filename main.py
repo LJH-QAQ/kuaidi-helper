@@ -13,6 +13,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 from starlette.requests import Request
 
+from core.models import ResultFormatError
 from database import init_db, get_db, Package
 from schemas import (
     ParsedPackage,
@@ -42,6 +43,7 @@ from services import (
     save_from_sms,
     save_from_image,
     FIELDS,
+    ModelCallError,
 )
 
 # ── 初始化 ──
@@ -115,8 +117,12 @@ async def api_parse_sms(text: str = Form(...)):
             },
             message="解析成功",
         )
-    except Exception as e:
-        return APIResponse(success=False, message=f"解析失败：{e}")
+    except ResultFormatError:
+        return APIResponse(success=False, message="返回格式不合格，请重试或改用手动录入")
+    except ModelCallError:
+        return APIResponse(success=False, message="调用 AI 失败，请检查网络后重试")
+    except Exception:
+        return APIResponse(success=False, message="解析失败，请稍后重试")
 
 
 @app.post("/api/save-sms", response_model=APIResponse)
@@ -133,8 +139,12 @@ async def api_save_sms(text: str = Form(...), db: Session = Depends(get_db)):
             },
             message=f"已记录，缺少字段：{'、'.join(lacks) if lacks else '无'}",
         )
-    except Exception as e:
-        return APIResponse(success=False, message=f"保存失败：{e}")
+    except ResultFormatError:
+        return APIResponse(success=False, message="返回格式不合格，请重试或改用手动录入")
+    except ModelCallError:
+        return APIResponse(success=False, message="调用 AI 失败，请检查网络后重试")
+    except Exception:
+        return APIResponse(success=False, message="保存失败，请稍后重试")
 
 
 @app.post("/api/recognize-image", response_model=APIResponse)
@@ -173,8 +183,12 @@ async def api_recognize_image(
                 },
                 message="识别成功（预览，未入库）",
             )
-    except Exception as e:
-        return APIResponse(success=False, message=f"识别失败：{e}")
+    except ResultFormatError:
+        return APIResponse(success=False, message="返回格式不合格，请重试或改用手动录入")
+    except ModelCallError:
+        return APIResponse(success=False, message="调用 AI 失败，请检查网络后重试")
+    except Exception:
+        return APIResponse(success=False, message="识别失败，请稍后重试")
 
 
 # ═══════════════════════════════════════════════════════════════

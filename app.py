@@ -26,6 +26,7 @@ try:
         check_missing_fields,
         FIELDS,
         MISSING,
+        ModelCallError,
     )
     from schemas import (
         ParsedPackage,
@@ -34,6 +35,7 @@ try:
         SOURCE_AI_SMS,
         SOURCE_MANUAL,
     )
+    from core.models import ResultFormatError
 except SystemExit as e:
     st.error(f"配置缺失：{e}")
     st.stop()
@@ -65,6 +67,15 @@ def get_db():
 def flash(kind: str, message: str) -> None:
     """暂存提示，配合 st.rerun() 在下一轮页面显示。"""
     st.session_state["_flash"] = (kind, message)
+
+
+def ai_error_message(error: Exception, fallback: str) -> str:
+    """把 AI 相关异常翻译成用户能看懂的提示，不展示异常原文。"""
+    if isinstance(error, ResultFormatError):
+        return "返回格式不合格：AI 没有按约定返回 5 个字段，请重试或改用手动录入。"
+    if isinstance(error, ModelCallError):
+        return "调用 AI 失败，请检查网络或配置后重试。"
+    return fallback
 
 
 def render_parsed(parsed: ParsedPackage) -> None:
@@ -138,7 +149,7 @@ with tab_image:
                 flash("success", f"✅ 已入库：{pkg.station} · {pkg.pickup_code}")
                 st.rerun()
             except Exception as e:
-                st.error(f"识别失败：{e}")
+                st.error(ai_error_message(e, "识别失败，请稍后重试。"))
 
 # 入口二：AI 短信解析（先预览，确认后保存）
 with tab_sms:
@@ -157,7 +168,7 @@ with tab_sms:
             st.session_state["sms_source_text"] = sms_text
         except Exception as e:
             st.session_state.pop("sms_parsed", None)
-            st.error(f"解析失败：{e}")
+            st.error(ai_error_message(e, "解析失败，请稍后重试。"))
 
     parsed = st.session_state.get("sms_parsed")
     if parsed:

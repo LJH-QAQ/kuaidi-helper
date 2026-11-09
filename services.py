@@ -12,6 +12,8 @@ from dotenv import load_dotenv
 from openai import OpenAI
 from sqlalchemy.orm import Session
 
+from core.models import validate_result
+from core.prompts import SMS_PARSE_PROMPT, VISION_PARSE_PROMPT
 from database import Package
 from schemas import (
     ParsedPackage,
@@ -41,39 +43,8 @@ text_model = os.environ["COURSE_MODEL"]
 # Vision 模型单独配置（用同一个 API Key，但模型不同）
 vision_model = os.environ.get("COURSE_VISION_MODEL", "gpt-4o-mini")
 
-# ── 从参考代码提取的 System Prompt ──
-PARSE_TASK = """你是一个快递取件信息整理助手。请从用户提供的快递取件短信中，提取以下 5 个字段：
-
-1. tracking_number —— 快递编号
-2. station         —— 快递驿站（驿站/快递柜名称，尽量带上地址）
-3. recipient       —— 收件人
-4. pickup_code     —— 取件码
-5. deadline        —— 取件时限（如：24小时内、3日内）
-
-规则：
-- 严格依据原文，不要猜测或补充原文没有的信息
-- 如果某个字段在原文中没有提到，统一填"未提及"
-- 只输出 JSON，不要输出任何其他文字（不要加解释、不要加 markdown 代码块）
-
-输出格式示例：
-{"tracking_number":"SF1023847592","station":"东华路12号菜鸟驿站","recipient":"李华","pickup_code":"6-3-A18","deadline":"3日内"}"""
-
-# Vision 识别任务（和短信解析用相同的 5 个字段）
-VISION_TASK = """你是一个快递取件信息整理助手。请从用户提供的图片中，识别并提取以下 5 个字段：
-
-1. tracking_number —— 快递编号
-2. station         —— 快递驿站（驿站/快递柜名称，尽量带上地址）
-3. recipient       —— 收件人
-4. pickup_code     —— 取件码
-5. deadline        —— 取件时限（如：24小时内、3日内）
-
-规则：
-- 严格依据图片中实际显示的内容，不要猜测或补充图片没有的信息
-- 如果某个字段图片中没有提到，统一填"未提及"
-- 只输出 JSON，不要输出任何其他文字（不要加解释、不要加 markdown 代码块）
-
-输出格式示例：
-{"tracking_number":"SF1023847592","station":"东华路12号菜鸟驿站","recipient":"李华","pickup_code":"6-3-A18","deadline":"3日内"}"""
+# ── 提示词 ──
+# 已集中到 core/prompts.py：要调整提取规则先改那里，本文件只负责调用。
 
 # ── 字段元信息（从参考代码复用） ──
 FIELDS = {
@@ -91,24 +62,47 @@ CORE_FIELDS = ("tracking_number", "station", "recipient", "pickup_code")  # 取�
 # AI 解析层：调用 LLM，输入自然语言/图片，输出 ParsedPackage
 # ═══════════════════════════════════════════════════════════════
 
-def parse_json_output(text: str) -> dict:
-    """把 AI 输出解析成字典；AI 偶尔会包一层 ```json，这里做容错（从参考代码复用）"""
-    cleaned = text.strip()
+class ModelCallError(Exception):
+    """调用 AI 或解析其返回内容失败（区别于“格式不合格”）"""
+
+
+def request_model(messages: list[dict], model_name: str = text_model) -> str:
+    """发送一次对话请求，返回 AI 的原始文本；失败统一抛 ModelCallError。"""
+    try:
+        response = client.chat.completions.create(model=model_name, messages=messages)
+    except Exception as e:
+        raise ModelCallError("调用 AI 失败，请检查网络或配置后重试") from e
+
+    output_text = response.choices[0].message.content
+    if not isinstance(output_text, str) or not output_text.strip():
+        raise ModelCallError("AI 没有返回有效内容")
+    return output_text
+
+
+def parse_result(raw_text: str):
+    """把 AI 返回的文本解析成 JSON 数据；AI 偶尔会包一层 ```json，这里做容错。"""
+    cleaned = raw_text.strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
         cleaned = "\n".join(lines[1:-1]).strip()
-    return json.loads(cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError as e:
+        raise ModelCallError("AI 返回的内容不是有效 JSON") from e
 
 
 def parse_sms(sms_text: str) -> ParsedPackage:
-    """调用 LLM 解析一条快递短信 → 结构化 5 字段"""
+    """调用 LLM 解析一条快递短信 → 结构化 5 字段
+
+    流程：请求模型 → 解析 JSON → 校验格式 → 组装 ParsedPackage。
+    格式不合格抛 ResultFormatError，调用/解析失败抛 ModelCallError。
+    """
     messages = [
-        {"role": "system", "content": PARSE_TASK},
+        {"role": "system", "content": SMS_PARSE_PROMPT},
         {"role": "user", "content": sms_text},
     ]
-    response = client.chat.completions.create(model=text_model, messages=messages)
-    output_text = response.choices[0].message.content
-    info = parse_json_output(output_text)
+    raw_text = request_model(messages)
+    info = validate_result(parse_result(raw_text))
     return ParsedPackage(**info)
 
 
@@ -126,14 +120,13 @@ def recognize_image(image_bytes: bytes, mime_type: str = "image/jpeg") -> Parsed
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": VISION_TASK},
+                {"type": "text", "text": VISION_PARSE_PROMPT},
                 {"type": "image_url", "image_url": {"url": data_url}},
             ],
         }
     ]
-    response = client.chat.completions.create(model=vision_model, messages=messages)
-    output_text = response.choices[0].message.content
-    info = parse_json_output(output_text)
+    raw_text = request_model(messages, model_name=vision_model)
+    info = validate_result(parse_result(raw_text))
     return ParsedPackage(**info)
 
 
