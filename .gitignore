@@ -11,3 +11,8 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+
+# 本机自带的大目录与数据库文件，不进仓库
+Git/
+.conda/
+packages.db
