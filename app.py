@@ -4,6 +4,10 @@
 
 职责：只负责页面渲染和交互；AI 解析、图片识别、数据库读写全部复用
 services.py / database.py / schemas.py，不在这里重复实现业务逻辑。
+
+T04 流程：AI 解析/识别先出预览并留底原始结果，人工核对修改后
+点「确认并保存入库」；修改、确认、取消都不会重新请求 AI，
+页面上只有「解析预览 / 识别预览」按钮会调用模型。
 """
 import os
 
@@ -17,7 +21,7 @@ try:
     from database import SessionLocal, init_db
     from services import (
         parse_sms,
-        save_from_image,
+        recognize_image,
         create_package,
         list_packages,
         complete_package,
@@ -33,9 +37,10 @@ try:
         STATUS_PENDING,
         STATUS_COMPLETED,
         SOURCE_AI_SMS,
+        SOURCE_IMAGE,
         SOURCE_MANUAL,
     )
-    from core.models import ResultFormatError
+    from core.models import ResultFormatError, validate_result
 except SystemExit as e:
     st.error(f"配置缺失：{e}")
     st.stop()
@@ -79,11 +84,94 @@ def ai_error_message(error: Exception, fallback: str) -> str:
 
 
 def render_parsed(parsed: ParsedPackage) -> None:
-    """渲染 AI 解析结果，并提示缺失的必需字段。"""
+    """只读渲染一份 AI 解析结果（用作留底），并提示缺失的必需字段。"""
     st.table([{"字段": FIELDS[key], "内容": getattr(parsed, key)} for key in FIELDS])
     lacks = check_missing_fields(parsed)
     if lacks:
         st.warning("缺少必需字段：" + "、".join(lacks) + "，请手动补全")
+
+
+def clear_edit_fields(prefix: str) -> None:
+    """清掉一组编辑控件的会话值；下次渲染时重新从 AI 结果初始化。"""
+    for field in FIELDS:
+        st.session_state.pop(f"{prefix}_edit_{field}", None)
+
+
+def render_edit_fields(parsed: ParsedPackage, prefix: str, disabled: bool = False) -> dict:
+    """T04 人工校对台：渲染五个可编辑字段（固定 key），返回当前草稿。
+
+    AI 原始结果只作输入框初值；编辑值由带固定 key 的控件保存在
+    st.session_state 里，脚本重跑也不会丢，更不会触发 AI 请求。
+    """
+    col_a, col_b = st.columns(2)
+    return {
+        "tracking_number": col_a.text_input(
+            "快递编号",
+            value=parsed.tracking_number,
+            key=f"{prefix}_edit_tracking_number",
+            disabled=disabled,
+        ),
+        "station": col_b.text_input(
+            "快递驿站",
+            value=parsed.station,
+            key=f"{prefix}_edit_station",
+            disabled=disabled,
+        ),
+        "pickup_code": col_a.text_input(
+            "取件码",
+            value=parsed.pickup_code,
+            key=f"{prefix}_edit_pickup_code",
+            disabled=disabled,
+        ),
+        "recipient": col_b.text_input(
+            "收件人",
+            value=parsed.recipient,
+            key=f"{prefix}_edit_recipient",
+            disabled=disabled,
+        ),
+        "deadline": col_a.text_input(
+            "取件时限",
+            value=parsed.deadline,
+            key=f"{prefix}_edit_deadline",
+            disabled=disabled,
+        ),
+    }
+
+
+def confirm_and_save(
+    edited: dict, source: str, raw_text: str | None, prefix: str
+) -> None:
+    """人工确认后的入库检查与保存（T04 的「确认结果」）。
+
+    检查顺序：
+    1. 驿站、取件码是核心字段，留空不允许保存（草稿保留，提示补全）
+    2. 其余字段留空按业务约定记"未提及"（与手动录入同规则）
+    3. 组装后的五字段复用 core/models.py 的 validate_result（T03 检查员）
+    全程不调用 AI；失败保留草稿，成功后清空本次会话状态。
+    """
+    if not edited["station"].strip() or not edited["pickup_code"].strip():
+        st.error("快递驿站和取件码是必填项，请补全后再确认保存。")
+        return
+
+    confirmed = {field: value.strip() or MISSING for field, value in edited.items()}
+    try:
+        validate_result(confirmed)
+    except ResultFormatError as e:
+        st.error(f"确认结果不合格：{e}")
+        return
+
+    try:
+        with get_db() as db:
+            pkg = create_package(db=db, source=source, raw_text=raw_text, **confirmed)
+    except Exception as e:
+        st.error(f"保存失败：{e}")
+        return
+
+    st.session_state.pop(f"{prefix}_parsed", None)
+    st.session_state.pop(f"{prefix}_source_ref", None)
+    clear_edit_fields(prefix)
+    flash("success", f"✅ 已人工确认入库：{pkg.station} · {pkg.pickup_code}")
+    st.rerun()
 
 
 # ── 顶部标题与操作提示 ──
@@ -122,36 +210,70 @@ if warnings:
 # ── 三个录入入口 ──
 tab_image, tab_sms, tab_manual = st.tabs(["📸 图片识别", "📋 AI 短信解析", "✍️ 手动填写"])
 
-# 入口一：图片识别（点按钮才调用 AI，避免上传触发重复请求）
+# 入口一：图片识别（识别预览 → 人工核对修改 → 确认入库；点按钮才调用 AI）
 with tab_image:
     with st.form("image_form"):
         uploaded = st.file_uploader(
             "上传取件截图",
             type=["png", "jpg", "jpeg", "gif", "webp"],
         )
-        image_submit = st.form_submit_button("识别并入库", type="primary")
+        image_submit = st.form_submit_button("识别预览", type="primary")
 
     if uploaded is not None:
         st.image(uploaded, caption=uploaded.name, width=320)
 
+    # 换了图片：旧识别结果立即作废，避免旧图的字段串进新图
+    image_ref = (uploaded.name, uploaded.size) if uploaded is not None else None
+    if image_ref != st.session_state.get("image_source_ref"):
+        st.session_state.pop("image_parsed", None)
+        st.session_state.pop("image_source_ref", None)
+        clear_edit_fields("image")
+
+    # 页面上只有这个按钮会请求 AI；修改、确认、取消都不会重新调用模型
     if image_submit:
         if uploaded is None:
             st.error("请先选择一张图片")
         else:
             try:
                 with st.spinner("AI 识别中…"):
-                    with get_db() as db:
-                        pkg, _ = save_from_image(
-                            db,
-                            uploaded.getvalue(),
-                            uploaded.type or "image/jpeg",
-                        )
-                flash("success", f"✅ 已入库：{pkg.station} · {pkg.pickup_code}")
+                    parsed = recognize_image(
+                        uploaded.getvalue(),
+                        uploaded.type or "image/jpeg",
+                    )
+                st.session_state["image_parsed"] = parsed
+                st.session_state["image_source_ref"] = image_ref
+                st.session_state["image_extract_failed"] = False
+                clear_edit_fields("image")
                 st.rerun()
             except Exception as e:
+                # 失败留旧结果仅供查看，禁止确认，直到重新识别成功（T04 第 6 条）
+                st.session_state["image_extract_failed"] = True
                 st.error(ai_error_message(e, "识别失败，请稍后重试。"))
 
-# 入口二：AI 短信解析（先预览，确认后保存）
+    img_parsed = st.session_state.get("image_parsed")
+    if img_parsed:
+        image_blocked = bool(st.session_state.get("image_extract_failed"))
+        if image_blocked:
+            st.warning("上一次识别没有成功，当前显示的是更早的结果。请重新识别成功后再确认。")
+
+        with st.expander("AI 原始识别结果（留底，只读）"):
+            st.caption(f"对应图片：{uploaded.name}")
+            render_parsed(img_parsed)
+
+        st.markdown("**请核对并修改以下字段，再点「确认并保存入库」：**")
+        edited = render_edit_fields(img_parsed, "image", disabled=image_blocked)
+
+        col_save, col_cancel = st.columns(2)
+        if col_save.button("确认并保存入库", type="primary", disabled=image_blocked):
+            confirm_and_save(edited, source=SOURCE_IMAGE, raw_text=None, prefix="image")
+        if col_cancel.button("取消本次结果"):
+            st.session_state.pop("image_parsed", None)
+            st.session_state.pop("image_source_ref", None)
+            st.session_state.pop("image_extract_failed", None)
+            clear_edit_fields("image")
+            st.rerun()
+
+# 入口二：AI 短信解析（解析预览 → 人工核对修改 → 确认入库）
 with tab_sms:
     sms_text = st.text_area(
         "粘贴快递取件短信",
@@ -160,41 +282,52 @@ with tab_sms:
         key="sms_text",
     )
 
+    # 页面上只有这个按钮会请求 AI；修改、确认、取消都不会重新调用模型
     if st.button("解析预览", type="primary", disabled=not sms_text.strip()):
         try:
             with st.spinner("AI 解析中…"):
                 parsed = parse_sms(sms_text)
             st.session_state["sms_parsed"] = parsed
-            st.session_state["sms_source_text"] = sms_text
+            st.session_state["sms_source_ref"] = sms_text  # 结果绑定本次原文
+            st.session_state["sms_extract_failed"] = False
+            clear_edit_fields("sms")  # 新一次提取覆盖旧草稿
         except Exception as e:
-            st.session_state.pop("sms_parsed", None)
+            # 请求失败保留旧草稿仅供查看，禁止确认，直到重新解析成功（T04 第 6 条）
+            st.session_state["sms_extract_failed"] = True
             st.error(ai_error_message(e, "解析失败，请稍后重试。"))
 
-    parsed = st.session_state.get("sms_parsed")
-    if parsed:
-        render_parsed(parsed)
-        text_changed = st.session_state.get("sms_source_text") != sms_text
+    sms_parsed = st.session_state.get("sms_parsed")
+    if sms_parsed:
+        # 原文改了但没重新解析：旧结果不能冒充新原文的结果（T04 第 6 条）
+        text_changed = st.session_state.get("sms_source_ref") != sms_text
+        blocked = bool(st.session_state.get("sms_extract_failed"))
         if text_changed:
-            st.info("短信内容已修改，请重新点击「解析预览」后再保存。")
-        if st.button("保存入库", type="secondary", disabled=text_changed):
-            try:
-                with get_db() as db:
-                    pkg = create_package(
-                        db=db,
-                        tracking_number=parsed.tracking_number,
-                        station=parsed.station,
-                        pickup_code=parsed.pickup_code,
-                        recipient=parsed.recipient,
-                        deadline=parsed.deadline,
-                        source=SOURCE_AI_SMS,
-                        raw_text=st.session_state.get("sms_source_text"),
-                    )
-                st.session_state.pop("sms_parsed", None)
-                st.session_state.pop("sms_source_text", None)
-                flash("success", f"✅ 已入库：{pkg.station} · {pkg.pickup_code}")
-                st.rerun()
-            except Exception as e:
-                st.error(f"保存失败：{e}")
+            st.warning("短信内容已修改，下面这份结果对应的是修改前的原文；请重新点击「解析预览」。")
+        elif blocked:
+            st.warning("上一次解析没有成功，当前显示的是更早的结果。请重新解析成功后再确认。")
+
+        with st.expander("AI 原始解析结果（留底，只读）"):
+            st.caption("对应原文：" + (st.session_state.get("sms_source_ref") or "（未记录）"))
+            render_parsed(sms_parsed)
+
+        st.markdown("**请核对并修改以下字段，再点「确认并保存入库」：**")
+        edited = render_edit_fields(sms_parsed, "sms", disabled=text_changed or blocked)
+
+        col_save, col_cancel = st.columns(2)
+        if col_save.button("确认并保存入库", type="primary", disabled=text_changed or blocked):
+            confirm_and_save(
+                edited,
+                source=SOURCE_AI_SMS,
+                raw_text=st.session_state.get("sms_source_ref"),
+                prefix="sms",
+            )
+        if col_cancel.button("取消本次结果"):
+            # 清除原文绑定、AI 结果和编辑值；顶部输入框保留，方便直接重试
+            st.session_state.pop("sms_parsed", None)
+            st.session_state.pop("sms_source_ref", None)
+            st.session_state.pop("sms_extract_failed", None)
+            clear_edit_fields("sms")
+            st.rerun()
 
 # 入口三：手动填写
 with tab_manual:

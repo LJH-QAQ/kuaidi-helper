@@ -2,10 +2,12 @@
 
 只依赖基础 Python，不依赖 FastAPI / Pydantic，方便单独测试。
 
-注意区分两件事：
+注意区分三件事：
 - 这里检查的是"AI 交作业的格式"（缺字段、类型不对、乱加字段 → 属于异常）
 - services.py 的 check_missing_fields 检查的是"业务上缺信息"
   （原文没写、值为"未提及" → 属于正常，提醒用户补全即可）
+- T04 起人工确认入库前（app.py 的 confirm_and_save）也会复用
+  validate_result，复查用户修改后的五字段，两处共用同一套检查
 """
 
 # AI 必须交齐的 5 个字段（顺序与提示词一致）
