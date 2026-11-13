@@ -63,6 +63,11 @@ SOURCE_LABELS = {
     "manual": "✍️ 手动录入",
 }
 
+STATUS_LABELS = {
+    STATUS_PENDING: "待取件",
+    STATUS_COMPLETED: "已取件",
+}
+
 
 def get_db():
     """每次脚本执行新建一个 Session，用完自动关闭。"""
@@ -182,9 +187,15 @@ if pending_flash:
     getattr(st, kind)(message)
 
 # ── 读取数据并展示统计 ──
-with get_db() as db:
-    pending = list_packages(db, status=STATUS_PENDING)
-    completed = list_packages(db, status=STATUS_COMPLETED)
+try:
+    with get_db() as db:
+        all_packages = list_packages(db)  # 全部记录：待取件 + 已取件
+        pending = [p for p in all_packages if p.status == STATUS_PENDING]
+        completed = [p for p in all_packages if p.status == STATUS_COMPLETED]
+except Exception as e:
+    # 读取失败必须明说，不能伪装成“暂无记录”（T05 保存第 7 条）
+    st.error(f"读取失败：{e}")
+    st.stop()
 
 stat_pending, stat_completed = st.columns(2)
 stat_pending.metric("待取件", len(pending))
@@ -433,6 +444,49 @@ with st.expander(f"📜 已取件历史（{len(completed)}）"):
             width="stretch",
             hide_index=True,
         )
+
+# ── 资料库：全部记录留档（可查看原文，不调用 AI、不修改记录） ──
+with st.expander(f"📚 资料库（全部记录 {len(all_packages)} 条）"):
+    if not all_packages:
+        st.caption("暂无记录")
+    else:
+        st.dataframe(
+            [
+                {
+                    "编号": p.id,
+                    "驿站": p.station,
+                    "取件码": p.pickup_code,
+                    "状态": STATUS_LABELS.get(p.status, p.status),
+                    "来源": SOURCE_LABELS.get(p.source, p.source),
+                    "保存时间": (
+                        p.created_at.strftime("%Y-%m-%d %H:%M")
+                        if p.created_at
+                        else "-"
+                    ),
+                }
+                for p in all_packages
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+
+        st.markdown("**点开一条记录可查看完整内容：**")
+        for p in all_packages:
+            with st.expander(
+                f"#{p.id} · {p.station} · {p.pickup_code}"
+                f" · {STATUS_LABELS.get(p.status, p.status)}"
+            ):
+                st.table(
+                    [{"字段": FIELDS[key], "内容": getattr(p, key)} for key in FIELDS]
+                )
+                st.markdown("**原始短信：**")
+                st.text(p.raw_text or "未记录（手动录入或图片识别没有原文）")
+                st.caption(
+                    f"来源：{SOURCE_LABELS.get(p.source, p.source)}"
+                    f" ｜ 保存时间："
+                    f"{p.created_at.strftime('%Y-%m-%d %H:%M') if p.created_at else '-'}"
+                    f" ｜ 状态：{STATUS_LABELS.get(p.status, p.status)}"
+                )
 
 st.caption(
     "数据源：SQLite"
