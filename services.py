@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 from sqlalchemy.orm import Session
 
+from core.excel_importer import IMPORT_FIELDS, validate_rows
 from core.models import validate_result
 from core.prompts import SMS_PARSE_PROMPT, VISION_PARSE_PROMPT
 from database import Package
@@ -174,6 +175,47 @@ def create_package(
     db.commit()
     db.refresh(pkg)
     return pkg
+
+
+def import_packages(db: Session, rows: list[dict]) -> dict:
+    """七字段完全相同的记录跳过，整批只提交一次，失败全部回滚。"""
+    validate_rows(rows)
+    try:
+        before = db.query(Package).count()
+        seen = {
+            tuple(getattr(pkg, name) for name in IMPORT_FIELDS)
+            for pkg in db.query(Package).all()
+        }
+        added = 0
+        skipped = 0
+        for row in rows:
+            key = tuple(row[name] for name in IMPORT_FIELDS)
+            if key in seen:
+                skipped += 1
+                continue
+            db.add(
+                Package(
+                    **{name: row[name] for name in IMPORT_FIELDS},
+                    arrival_time=datetime.utcnow(),
+                    status=STATUS_PENDING,
+                )
+            )
+            seen.add(key)
+            added += 1
+
+        db.flush()
+        after = db.query(Package).count()
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "added": added,
+        "skipped": skipped,
+        "before": before,
+        "after": after,
+    }
 
 
 def list_packages(db: Session, status: str | None = None) -> list[Package]:

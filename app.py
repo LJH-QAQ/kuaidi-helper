@@ -9,6 +9,7 @@ T04 流程：AI 解析/识别先出预览并留底原始结果，人工核对修
 点「确认并保存入库」；修改、确认、取消都不会重新请求 AI，
 页面上只有「解析预览 / 识别预览」按钮会调用模型。
 """
+import hashlib
 import os
 
 import streamlit as st
@@ -23,6 +24,7 @@ try:
         parse_sms,
         recognize_image,
         create_package,
+        import_packages,
         list_packages,
         complete_package,
         delete_package,
@@ -39,6 +41,11 @@ try:
         SOURCE_AI_SMS,
         SOURCE_IMAGE,
         SOURCE_MANUAL,
+    )
+    from core.excel_importer import (
+        ImportValidationError,
+        parse_excel_with_sheet,
+        validate_rows,
     )
     from core.models import ResultFormatError, validate_result
 except SystemExit as e:
@@ -61,6 +68,7 @@ SOURCE_LABELS = {
     "image": "📸 图片识别",
     "ai_sms": "🤖 AI 解析",
     "manual": "✍️ 手动录入",
+    "excel": "Excel 批量导入",
 }
 
 STATUS_LABELS = {
@@ -218,8 +226,10 @@ for pkg in pending:
 if warnings:
     st.warning("以下记录缺少必需字段：\n\n" + "\n".join(f"- {item}" for item in warnings))
 
-# ── 三个录入入口 ──
-tab_image, tab_sms, tab_manual = st.tabs(["📸 图片识别", "📋 AI 短信解析", "✍️ 手动填写"])
+# ── 四个录入入口 ──
+tab_image, tab_sms, tab_manual, tab_excel = st.tabs(
+    ["📸 图片识别", "📋 AI 短信解析", "✍️ 手动填写", "Excel 批量导入"]
+)
 
 # 入口一：图片识别（识别预览 → 人工核对修改 → 确认入库；点按钮才调用 AI）
 with tab_image:
@@ -370,6 +380,109 @@ with tab_manual:
                 st.rerun()
             except Exception as e:
                 st.error(f"保存失败：{e}")
+
+# 入口四：Excel 检查与预览 → 人工确认 → 单事务批量入库
+with tab_excel:
+    st.markdown("上传已整理好的七列表格；上传和预览不会保存数据，也不会调用 AI。")
+    st.caption(
+        "表头顺序：tracking_number, station, recipient, pickup_code, "
+        "deadline, raw_text, source"
+    )
+    uploaded_excel = st.file_uploader(
+        "上传快递资料 Excel",
+        type=["xlsx"],
+        key="excel_uploader",
+    )
+
+    if uploaded_excel is None:
+        st.session_state.pop("excel_source_ref", None)
+        st.session_state.pop("excel_import_result", None)
+        st.info("请选择 .xlsx 文件。第一行必须是标准表头，所有单元格都应为非空文本。")
+    else:
+        excel_content = uploaded_excel.getvalue()
+        excel_ref = (
+            uploaded_excel.name,
+            hashlib.sha256(excel_content).hexdigest(),
+        )
+        if st.session_state.get("excel_source_ref") != excel_ref:
+            st.session_state["excel_source_ref"] = excel_ref
+            st.session_state.pop("excel_import_result", None)
+
+        try:
+            sheet_name, excel_rows = parse_excel_with_sheet(excel_content)
+        except ImportValidationError as e:
+            st.session_state.pop("excel_import_result", None)
+            st.error(
+                "Excel 读取失败：\n\n"
+                + "\n".join(f"- {error}" for error in e.errors)
+            )
+        else:
+            st.caption(f"工作表：{sheet_name}")
+            st.metric("本批资料", len(excel_rows))
+            if excel_rows:
+                st.dataframe(
+                    [
+                        {
+                            "序号": index,
+                            **{FIELDS[name]: row.get(name) for name in FIELDS},
+                        }
+                        for index, row in enumerate(excel_rows, start=1)
+                    ],
+                    width="stretch",
+                    hide_index=True,
+                )
+                st.markdown("**展开一条资料可查看完整原文和来源：**")
+                for index, row in enumerate(excel_rows, start=1):
+                    with st.expander(
+                        f"第 {index} 条 · {row.get('station')} · {row.get('pickup_code')}"
+                    ):
+                        st.markdown("**原始短信：**")
+                        st.text(row.get("raw_text") or "（空）")
+                        st.markdown("**来源：**")
+                        st.text(row.get("source") or "（空）")
+
+            try:
+                validate_rows(excel_rows)
+            except ImportValidationError as e:
+                st.session_state.pop("excel_import_result", None)
+                st.error(
+                    "本批资料不合格，整批不会入库：\n\n"
+                    + "\n".join(f"- {error}" for error in e.errors)
+                )
+            else:
+                st.success(f"本批 {len(excel_rows)} 条资料检查合格，确认后才会写入数据库。")
+                import_result = st.session_state.get("excel_import_result")
+                if import_result:
+                    st.success(
+                        f"批量导入完成：新增 {import_result['added']} 条，"
+                        f"重复跳过 {import_result['skipped']} 条。"
+                    )
+                    result_columns = st.columns(4)
+                    result_columns[0].metric("新增", import_result["added"])
+                    result_columns[1].metric("重复跳过", import_result["skipped"])
+                    result_columns[2].metric("导入前总数", import_result["before"])
+                    result_columns[3].metric("导入后总数", import_result["after"])
+
+                if st.button("确认批量导入", type="primary", key="excel_import_confirm"):
+                    st.session_state.pop("excel_import_result", None)
+                    try:
+                        # 点击时重新读取和校验当前文件，不能直接使用旧预览结果。
+                        _, confirmed_rows = parse_excel_with_sheet(
+                            uploaded_excel.getvalue()
+                        )
+                        validate_rows(confirmed_rows)
+                        with get_db() as db:
+                            result = import_packages(db, confirmed_rows)
+                    except ImportValidationError as e:
+                        st.error(
+                            "文件重新检查未通过，未写入数据库：\n\n"
+                            + "\n".join(f"- {error}" for error in e.errors)
+                        )
+                    except Exception as e:
+                        st.error(f"批量导入失败，本批已回滚：{e}")
+                    else:
+                        st.session_state["excel_import_result"] = result
+                        st.rerun()
 
 # ── 待取件列表（按驿站分组） ──
 st.subheader("📍 待取件包裹")
