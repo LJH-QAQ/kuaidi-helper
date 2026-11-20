@@ -26,6 +26,7 @@ try:
         create_package,
         import_packages,
         list_packages,
+        search_packages,
         complete_package,
         delete_package,
         group_by_station,
@@ -149,6 +150,20 @@ def render_edit_fields(parsed: ParsedPackage, prefix: str, disabled: bool = Fals
             disabled=disabled,
         ),
     }
+
+
+def clear_package_search() -> None:
+    """搜索条件变化后作废旧结果；即使改回原值也必须重新搜索。"""
+    state_keys = (
+        "package_search_results",
+        "package_search_done",
+        "package_search_error",
+    )
+    had_search_state = any(key in st.session_state for key in state_keys)
+    for key in state_keys:
+        st.session_state.pop(key, None)
+    if had_search_state:
+        st.session_state["package_search_changed"] = True
 
 
 def confirm_and_save(
@@ -483,6 +498,74 @@ with tab_excel:
                     else:
                         st.session_state["excel_import_result"] = result
                         st.rerun()
+
+# ── 快递资料检索：只读查询，不调用 AI ──
+st.divider()
+st.subheader("🔎 快递资料检索")
+st.caption("关键词查询快递编号、驿站、收件人、取件码和原始短信；驿站条件只查询驿站字段。")
+search_keyword = st.text_input(
+    "关键词",
+    placeholder="如：快递编号、取件码、收件人或短信内容",
+    key="search_keyword",
+    on_change=clear_package_search,
+)
+search_station = st.text_input(
+    "快递驿站",
+    placeholder="如：东华路、校园服务中心；留空不限驿站",
+    key="search_station",
+    on_change=clear_package_search,
+)
+search_requested = st.button(
+    "搜索快递资料",
+    key="package_search_button",
+    type="primary",
+)
+
+if search_requested:
+    st.session_state["package_search_changed"] = False
+    for key in ("package_search_results", "package_search_done", "package_search_error"):
+        st.session_state.pop(key, None)
+
+    keyword = search_keyword.strip()
+    station = search_station.strip()
+    if not keyword and not station:
+        st.info("请先输入关键词或快递驿站，再搜索。")
+    else:
+        try:
+            with get_db() as db:
+                results = search_packages(db, keyword=keyword, station=station)
+        except Exception as e:
+            st.session_state["package_search_error"] = str(e)
+            st.error(f"读取失败：{e}")
+        else:
+            st.session_state["package_search_results"] = results
+            st.session_state["package_search_done"] = True
+
+if st.session_state.get("package_search_changed"):
+    st.info("条件已修改，请重新搜索。")
+
+if st.session_state.get("package_search_done"):
+    results = st.session_state.get("package_search_results", [])
+    st.markdown(f"**候选快递资料：{len(results)} 条**")
+    st.caption("以下是候选快递资料，请打开完整字段和原始短信核对，不代表已满足其他取件要求。")
+    if not results:
+        st.info("没有匹配的快递资料")
+    for pkg in results:
+        with st.expander(f"#{pkg.id} · {pkg.station} · {pkg.pickup_code}"):
+            st.markdown(f"**快递编号：** {pkg.tracking_number}")
+            st.markdown(f"**完整驿站：** {pkg.station}")
+            st.markdown(f"**取件码：** {pkg.pickup_code}")
+            st.caption(
+                f"来源：{SOURCE_LABELS.get(pkg.source, pkg.source)}"
+                f" ｜ 状态：{STATUS_LABELS.get(pkg.status, pkg.status)}"
+            )
+            st.table([{"字段": FIELDS[key], "内容": getattr(pkg, key)} for key in FIELDS])
+            st.markdown("**原始短信：**")
+            st.text(pkg.raw_text or "未记录（手动录入或图片识别没有原文）")
+            st.caption(
+                "保存时间："
+                + (pkg.created_at.strftime("%Y-%m-%d %H:%M") if pkg.created_at else "-")
+            )
 
 # ── 待取件列表（按驿站分组） ──
 st.subheader("📍 待取件包裹")

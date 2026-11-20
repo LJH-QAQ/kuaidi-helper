@@ -10,6 +10,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import OpenAI
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from core.excel_importer import IMPORT_FIELDS, validate_rows
@@ -224,6 +225,30 @@ def list_packages(db: Session, status: str | None = None) -> list[Package]:
     if status:
         query = query.filter(Package.status == status)
     return query.all()
+
+
+def search_packages(db: Session, keyword: str = "", station: str = "") -> list[Package]:
+    """按关键词和驿站查找候选记录；特殊字符按字面匹配，全程只读。"""
+    keyword = keyword.strip()
+    station = station.strip()
+    if not keyword and not station:
+        return []
+
+    query = db.query(Package)
+    if keyword:
+        fields = (
+            Package.tracking_number,
+            Package.station,
+            Package.recipient,
+            Package.pickup_code,
+            Package.raw_text,
+        )
+        query = query.filter(
+            or_(*(field.icontains(keyword, autoescape=True) for field in fields))
+        )
+    if station:
+        query = query.filter(Package.station.icontains(station, autoescape=True))
+    return query.order_by(Package.id.desc()).all()
 
 
 def get_package(db: Session, package_id: int) -> Package | None:
