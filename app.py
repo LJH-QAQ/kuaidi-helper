@@ -49,6 +49,7 @@ try:
         validate_rows,
     )
     from core.models import ResultFormatError, validate_result
+    from core.qa import QAError, answer_from_document
 except SystemExit as e:
     st.error(f"配置缺失：{e}")
     st.stop()
@@ -164,6 +165,13 @@ def clear_package_search() -> None:
         st.session_state.pop(key, None)
     if had_search_state:
         st.session_state["package_search_changed"] = True
+
+
+def clear_qa_result() -> None:
+    """问答输入变化后作废旧回答，改回旧值也不会自动恢复。"""
+    st.session_state.pop("qa_result", None)
+    st.session_state.pop("qa_error", None)
+    st.session_state["qa_inputs_changed"] = True
 
 
 def confirm_and_save(
@@ -566,6 +574,88 @@ if st.session_state.get("package_search_done"):
                 "保存时间："
                 + (pkg.created_at.strftime("%Y-%m-%d %H:%M") if pkg.created_at else "-")
             )
+
+# ── 原文问答：只有点击“回答”才调用模型 ──
+st.divider()
+st.subheader("💬 快递资料原文问答")
+st.caption("选择一条带原文的已保存资料；回答会附上原文引文，方便核对。")
+qa_packages = [
+    p for p in all_packages
+    if isinstance(p.raw_text, str) and p.raw_text.strip()
+]
+
+if not qa_packages:
+    st.session_state.pop("qa_result", None)
+    st.session_state.pop("qa_error", None)
+    st.info("暂无带原文的已保存记录，请先通过短信解析或 Excel 导入资料。")
+else:
+    qa_by_id = {p.id: p for p in qa_packages}
+    if (
+        "qa_record_id" in st.session_state
+        and st.session_state["qa_record_id"] not in qa_by_id
+    ):
+        st.session_state.pop("qa_record_id", None)
+        clear_qa_result()
+
+    st.selectbox(
+        "选择快递资料",
+        options=list(qa_by_id),
+        format_func=lambda record_id: (
+            f"#{record_id} · {qa_by_id[record_id].station}"
+            f" · {qa_by_id[record_id].pickup_code}"
+            f" · {SOURCE_LABELS.get(qa_by_id[record_id].source, qa_by_id[record_id].source)}"
+        ),
+        key="qa_record_id",
+        on_change=clear_qa_result,
+    )
+    qa_question = st.text_area(
+        "你的问题",
+        placeholder="如：取件码是什么？需要在什么时候取件？",
+        key="qa_question",
+        on_change=clear_qa_result,
+    )
+
+    if st.button(
+        "回答",
+        key="qa_submit",
+        type="primary",
+        disabled=not qa_question.strip(),
+    ):
+        st.session_state.pop("qa_result", None)
+        st.session_state.pop("qa_error", None)
+        st.session_state["qa_inputs_changed"] = False
+        try:
+            with st.spinner("AI 正在根据原文回答…"):
+                st.session_state["qa_result"] = answer_from_document(
+                    st.session_state["qa_record_id"], qa_question
+                )
+        except QAError as e:
+            st.session_state["qa_error"] = str(e)
+        except Exception:
+            st.session_state["qa_error"] = "问答失败，请稍后重试。"
+
+    if st.session_state.get("qa_inputs_changed"):
+        st.info("资料或问题已修改，请重新提问。")
+    if st.session_state.get("qa_error"):
+        st.error(st.session_state["qa_error"])
+
+    qa_result = st.session_state.get("qa_result")
+    if qa_result:
+        qa_record, qa_answer = qa_result
+        st.markdown(f"**回答：** {qa_answer['answer']}")
+        st.markdown("**原文引文：**")
+        if qa_answer["evidence"]:
+            for quote in qa_answer["evidence"]:
+                st.text(quote)
+        else:
+            st.info("没有可支持的原文引文。")
+        st.caption(f"不确定性：{qa_answer['uncertainty'] or '未说明'}")
+        st.caption(
+            f"对应资料：#{qa_record['id']} · {qa_record['station']}"
+            f" · 来源：{SOURCE_LABELS.get(qa_record['source'], qa_record['source'])}"
+        )
+        with st.expander("查看本次回答对应的完整原文"):
+            st.text(qa_record["raw_text"])
 
 # ── 待取件列表（按驿站分组） ──
 st.subheader("📍 待取件包裹")
