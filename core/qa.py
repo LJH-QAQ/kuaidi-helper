@@ -48,16 +48,23 @@ def prepare_context(record_id, question):
     return document, question.strip()
 
 
-def request_answer(raw_text, question):
-    """把一份原文和一个问题提交给模型，返回模型的 JSON 文本。"""
+def request_answer(raw_text, question, history=None, package_hint=""):
+    """把一份原文和问题提交给模型，返回模型的 JSON 文本。
+
+    history / package_hint 只用于理解追问里的省略和指代；
+    没有它们时，请求内容与 T08 完全一致。
+    """
+    payload = {"raw_text": raw_text, "question": question}
+    if history:
+        payload["history"] = history
+    if package_hint:
+        payload["package_hint"] = package_hint
+
     messages = [
         {"role": "system", "content": DOCUMENT_QA_PROMPT},
         {
             "role": "user",
-            "content": json.dumps(
-                {"raw_text": raw_text, "question": question},
-                ensure_ascii=False,
-            ),
+            "content": json.dumps(payload, ensure_ascii=False),
         },
     ]
     try:
@@ -106,8 +113,13 @@ def validate_answer(payload, raw_text):
     return validated
 
 
-def answer_from_document(record_id, question):
+def answer_from_document(record_id, question, history=None, package_hint=""):
     """完成读取原文、请求模型和引文校验，不修改数据库。"""
     document, cleaned_question = prepare_context(record_id, question)
-    payload = request_answer(document["raw_text"], cleaned_question)
+    payload = request_answer(
+        document["raw_text"],
+        cleaned_question,
+        history=history,
+        package_hint=package_hint,
+    )
     return document, validate_answer(payload, document["raw_text"])

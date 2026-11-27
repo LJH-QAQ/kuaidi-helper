@@ -49,6 +49,7 @@ try:
         validate_rows,
     )
     from core.models import ResultFormatError, validate_result
+    from core import dialogue
     from core.qa import QAError, answer_from_document
 except SystemExit as e:
     st.error(f"配置缺失：{e}")
@@ -163,6 +164,7 @@ def clear_package_search() -> None:
     had_search_state = any(key in st.session_state for key in state_keys)
     for key in state_keys:
         st.session_state.pop(key, None)
+    dialogue.invalidate_search(st.session_state)
     if had_search_state:
         st.session_state["package_search_changed"] = True
 
@@ -172,6 +174,125 @@ def clear_qa_result() -> None:
     st.session_state.pop("qa_result", None)
     st.session_state.pop("qa_error", None)
     st.session_state["qa_inputs_changed"] = True
+
+
+def on_record_change() -> None:
+    """换了一份资料：旧答案、旧包裹线索和短历史都不能留给新资料。"""
+    dialogue.on_record_change(st.session_state)
+
+
+def on_scope_change() -> None:
+    """切换谈论范围时先清掉上一份展示答案，避免串台。"""
+    dialogue.clear_answer(st.session_state)
+    dialogue.clear_pending(st.session_state)
+    st.session_state.pop(dialogue.NOTICE_KEY, None)
+
+
+def run_dialogue_action(action: dict, qa_by_id: dict) -> None:
+    """处理上一轮按钮提交的动作。
+
+    这些动作必须在问答控件实例化之前执行，否则程序状态改了，
+    选择框却还停在旧资料上，页面和程序就会各指一份。
+    """
+    ss = st.session_state
+    kind = action.get("kind")
+
+    if kind == "new_topic":
+        dialogue.reset_topic(ss)
+        dialogue.set_notice(ss, "已开启新话题，请先搜索快递资料。")
+        return
+
+    if kind == "clarify_list":
+        result = dialogue.choose_clarification(ss, "list")
+        if result == "ok":
+            record = qa_by_id.get(ss.get(dialogue.RECORD_KEY))
+            if record is not None:
+                dialogue.set_notice(
+                    ss,
+                    "已切换到本次搜索的第 2 份资料："
+                    f"#{record.id} · {record.station} · {record.pickup_code}",
+                )
+        elif result == "missing":
+            dialogue.set_notice(ss, "本次搜索结果没有第二份资料。")
+        else:
+            dialogue.set_notice(ss, "上次搜索的候选列表已失效，请重新搜索后再试。")
+        return
+
+    if kind == "clarify_package":
+        dialogue.choose_clarification(ss, "package")
+        return
+
+    if kind != "submit":
+        return
+
+    question = action.get("question", "")
+    scope_now = action.get("scope", dialogue.SCOPE_RECORD)
+    pending = dialogue.pending(ss)
+    ss["qa_inputs_changed"] = False
+
+    if pending == dialogue.PENDING_PACKAGE:
+        record = qa_by_id.get(ss.get(dialogue.RECORD_KEY))
+        raw_text = record.raw_text if record is not None else ""
+        if dialogue.submit_package_clue(ss, question, raw_text):
+            dialogue.set_notice(ss, f"已记下当前包裹线索：{dialogue.package_hint(ss)}")
+        else:
+            ss[dialogue.ERROR_KEY] = (
+                "当前原文里没有找到这个取件码或快递编号，请核对后重新输入。"
+            )
+        return
+
+    if pending == dialogue.PENDING_SCOPE:
+        if "包裹" in question:
+            dialogue.choose_clarification(ss, "package")
+        elif "资料" in question or "搜索" in question:
+            run_dialogue_action({"kind": "clarify_list"}, qa_by_id)
+        else:
+            dialogue.set_notice(
+                ss,
+                "请说明你指的是搜索结果里的第二份资料，还是这份资料里的第二个包裹。",
+            )
+        return
+
+    if scope_now == dialogue.SCOPE_LIST:
+        if dialogue.is_second_request(question):
+            run_dialogue_action({"kind": "clarify_list"}, qa_by_id)
+        else:
+            dialogue.set_notice(
+                ss,
+                "当前谈论的是候选资料列表。请先说“第二个呢？”，或选择一份资料后再提问。",
+            )
+        return
+
+    record_id = ss.get(dialogue.RECORD_KEY)
+    if record_id not in qa_by_id:
+        dialogue.set_notice(ss, "请先选择一份快递资料，再提问。")
+        return
+
+    if dialogue.is_second_request(question):
+        dialogue.clear_answer(ss)
+        ss[dialogue.PENDING_KEY] = dialogue.PENDING_SCOPE
+        dialogue.set_notice(
+            ss, "你指的是搜索结果里的第二份资料，还是这份资料里的第二个包裹？"
+        )
+        return
+
+    ss.pop(dialogue.ERROR_KEY, None)
+    ss.pop(dialogue.RESULT_KEY, None)
+    try:
+        with st.spinner("AI 正在根据原文回答…"):
+            result = answer_from_document(
+                record_id,
+                question,
+                history=dialogue.history(ss),
+                package_hint=dialogue.package_hint(ss),
+            )
+    except QAError as exc:
+        ss[dialogue.ERROR_KEY] = str(exc)
+    except Exception:
+        ss[dialogue.ERROR_KEY] = "问答失败，请稍后重试。"
+    else:
+        ss[dialogue.RESULT_KEY] = result
+        dialogue.record_success(ss, question, result[1])
 
 
 def confirm_and_save(
@@ -533,6 +654,7 @@ if search_requested:
     st.session_state["package_search_changed"] = False
     for key in ("package_search_results", "package_search_done", "package_search_error"):
         st.session_state.pop(key, None)
+    dialogue.invalidate_search(st.session_state)
 
     keyword = search_keyword.strip()
     station = search_station.strip()
@@ -548,6 +670,7 @@ if search_requested:
         else:
             st.session_state["package_search_results"] = results
             st.session_state["package_search_done"] = True
+            dialogue.remember_search(st.session_state, results)
 
 if st.session_state.get("package_search_changed"):
     st.info("条件已修改，请重新搜索。")
@@ -575,87 +698,170 @@ if st.session_state.get("package_search_done"):
                 + (pkg.created_at.strftime("%Y-%m-%d %H:%M") if pkg.created_at else "-")
             )
 
-# ── 原文问答：只有点击“回答”才调用模型 ──
+# ── 原文问答：只有点击“回答”才调用模型；T09 增加连续追问上下文 ──
 st.divider()
 st.subheader("💬 快递资料原文问答")
-st.caption("选择一条带原文的已保存资料；回答会附上原文引文，方便核对。")
+st.caption(
+    "选择一条带原文的已保存资料；回答会附上原文引文，方便核对。"
+    "可以直接追问，也可以对候选资料列表说“第二个呢？”。"
+)
 qa_packages = [
     p for p in all_packages
     if isinstance(p.raw_text, str) and p.raw_text.strip()
 ]
 
 if not qa_packages:
-    st.session_state.pop("qa_result", None)
-    st.session_state.pop("qa_error", None)
+    st.session_state.pop(dialogue.RECORD_KEY, None)
+    dialogue.clear_answer(st.session_state)
+    dialogue.clear_history(st.session_state)
+    dialogue.clear_pending(st.session_state)
     st.info("暂无带原文的已保存记录，请先通过短信解析或 Excel 导入资料。")
 else:
     qa_by_id = {p.id: p for p in qa_packages}
-    if (
-        "qa_record_id" in st.session_state
-        and st.session_state["qa_record_id"] not in qa_by_id
-    ):
-        st.session_state.pop("qa_record_id", None)
-        clear_qa_result()
 
-    st.selectbox(
-        "选择快递资料",
-        options=list(qa_by_id),
-        format_func=lambda record_id: (
-            f"#{record_id} · {qa_by_id[record_id].station}"
-            f" · {qa_by_id[record_id].pickup_code}"
-            f" · {SOURCE_LABELS.get(qa_by_id[record_id].source, qa_by_id[record_id].source)}"
-        ),
-        key="qa_record_id",
-        on_change=clear_qa_result,
-    )
-    qa_question = st.text_area(
-        "你的问题",
-        placeholder="如：取件码是什么？需要在什么时候取件？",
-        key="qa_question",
-        on_change=clear_qa_result,
-    )
+    # 选中的资料已不存在（例如被删除）：先清理，避免控件和状态各指一份
+    if st.session_state.get(dialogue.RECORD_KEY) not in qa_by_id:
+        st.session_state.pop(dialogue.RECORD_KEY, None)
+        dialogue.clear_answer(st.session_state)
+        dialogue.clear_history(st.session_state)
+        dialogue.clear_pending(st.session_state)
+        st.session_state.pop(dialogue.HINT_KEY, None)
 
-    if st.button(
-        "回答",
-        key="qa_submit",
-        type="primary",
-        disabled=not qa_question.strip(),
-    ):
-        st.session_state.pop("qa_result", None)
-        st.session_state.pop("qa_error", None)
-        st.session_state["qa_inputs_changed"] = False
-        try:
-            with st.spinner("AI 正在根据原文回答…"):
-                st.session_state["qa_result"] = answer_from_document(
-                    st.session_state["qa_record_id"], qa_question
-                )
-        except QAError as e:
-            st.session_state["qa_error"] = str(e)
-        except Exception:
-            st.session_state["qa_error"] = "问答失败，请稍后重试。"
+    # 上一轮按钮留下的动作必须在控件实例化前处理，
+    # 这样“第二个呢？”才能真正改写选择框，而不是让控件和程序状态各指一份。
+    pending_action = st.session_state.pop(dialogue.ACTION_KEY, None)
+    if pending_action:
+        run_dialogue_action(pending_action, qa_by_id)
 
-    if st.session_state.get("qa_inputs_changed"):
-        st.info("资料或问题已修改，请重新提问。")
-    if st.session_state.get("qa_error"):
-        st.error(st.session_state["qa_error"])
+    notice = st.session_state.pop(dialogue.NOTICE_KEY, None)
+    if notice:
+        st.info(notice)
 
-    qa_result = st.session_state.get("qa_result")
-    if qa_result:
-        qa_record, qa_answer = qa_result
-        st.markdown(f"**回答：** {qa_answer['answer']}")
-        st.markdown("**原文引文：**")
-        if qa_answer["evidence"]:
-            for quote in qa_answer["evidence"]:
-                st.text(quote)
-        else:
-            st.info("没有可支持的原文引文。")
-        st.caption(f"不确定性：{qa_answer['uncertainty'] or '未说明'}")
-        st.caption(
-            f"对应资料：#{qa_record['id']} · {qa_record['station']}"
-            f" · 来源：{SOURCE_LABELS.get(qa_record['source'], qa_record['source'])}"
+    if dialogue.needs_search(st.session_state):
+        st.info("请先搜索快递资料，再选择一条记录提问。")
+    else:
+        list_ready = dialogue.candidates_ready(st.session_state)
+        scope_options = [dialogue.SCOPE_RECORD]
+        if list_ready:
+            scope_options.append(dialogue.SCOPE_LIST)
+        if (
+            st.session_state.get(dialogue.SCOPE_KEY) == dialogue.SCOPE_LIST
+            and not list_ready
+        ):
+            st.session_state[dialogue.SCOPE_KEY] = dialogue.SCOPE_RECORD
+
+        st.radio(
+            "谈论范围",
+            scope_options,
+            key=dialogue.SCOPE_KEY,
+            horizontal=True,
+            on_change=on_scope_change,
         )
-        with st.expander("查看本次回答对应的完整原文"):
-            st.text(qa_record["raw_text"])
+
+        if dialogue.scope(st.session_state) == dialogue.SCOPE_LIST:
+            items = dialogue.candidates(st.session_state)
+            st.caption("本次候选资料（按页面显示顺序，第 2 项不一定是数据库 id=2）：")
+            st.caption(
+                " → ".join(
+                    f"{index}. {item['label']}"
+                    for index, item in enumerate(items, start=1)
+                )
+            )
+        else:
+            current = qa_by_id.get(st.session_state.get(dialogue.RECORD_KEY))
+            if current is not None:
+                st.caption(
+                    f"当前谈论：#{current.id} · {current.station}"
+                    f" · 取件码 {current.pickup_code}"
+                )
+
+        current_pending = dialogue.pending(st.session_state)
+        if current_pending == dialogue.PENDING_SCOPE:
+            st.warning("你指的是搜索结果里的第二份资料，还是这份资料里的第二个包裹？")
+            col_list, col_package = st.columns(2)
+            if col_list.button("搜索结果里的第二份资料", key="t09_clarify_list"):
+                st.session_state[dialogue.ACTION_KEY] = {"kind": "clarify_list"}
+                st.rerun()
+            if col_package.button("这份资料里的第二个包裹", key="t09_clarify_package"):
+                st.session_state[dialogue.ACTION_KEY] = {"kind": "clarify_package"}
+                st.rerun()
+        elif current_pending == dialogue.PENDING_PACKAGE:
+            st.info("请说出这份资料里的取件码或快递编号，我在当前原文中核对后再继续。")
+
+        if st.session_state.get(dialogue.SCOPE_KEY) != dialogue.SCOPE_LIST:
+            st.selectbox(
+                "选择快递资料",
+                options=list(qa_by_id),
+                format_func=lambda record_id: (
+                    f"#{record_id} · {qa_by_id[record_id].station}"
+                    f" · {qa_by_id[record_id].pickup_code}"
+                    f" · {SOURCE_LABELS.get(qa_by_id[record_id].source, qa_by_id[record_id].source)}"
+                ),
+                key=dialogue.RECORD_KEY,
+                on_change=on_record_change,
+            )
+
+        if dialogue.scope(st.session_state) == dialogue.SCOPE_LIST:
+            question_label = "对候选资料列表说一句"
+            question_placeholder = "如：第二个呢？"
+        elif current_pending == dialogue.PENDING_PACKAGE:
+            question_label = "请补充取件码或快递编号"
+            question_placeholder = "如：6-3-A18 或 SF20261116002"
+        else:
+            question_label = "你的问题"
+            question_placeholder = "如：取件码是什么？需要在什么时候取件？"
+
+        qa_question = st.text_area(
+            question_label,
+            placeholder=question_placeholder,
+            key="qa_question",
+            on_change=clear_qa_result,
+        )
+
+        col_ask, col_new = st.columns([2, 1])
+        ask_clicked = col_ask.button(
+            "回答",
+            key="qa_submit",
+            type="primary",
+            disabled=not qa_question.strip(),
+        )
+        new_topic_clicked = col_new.button("开启新话题", key="t09_new_topic")
+
+        if ask_clicked:
+            st.session_state[dialogue.ACTION_KEY] = {
+                "kind": "submit",
+                "question": qa_question.strip(),
+                "scope": dialogue.scope(st.session_state),
+            }
+            st.rerun()
+        if new_topic_clicked:
+            st.session_state[dialogue.ACTION_KEY] = {"kind": "new_topic"}
+            st.rerun()
+
+        if st.session_state.get("qa_inputs_changed"):
+            st.info("资料或问题已修改，请重新提问。")
+        if st.session_state.get(dialogue.ERROR_KEY):
+            st.error(st.session_state[dialogue.ERROR_KEY])
+
+        qa_result = st.session_state.get(dialogue.RESULT_KEY)
+        if qa_result:
+            qa_record, qa_answer = qa_result
+            st.markdown(f"**回答：** {qa_answer['answer']}")
+            st.markdown("**原文引文：**")
+            if qa_answer["evidence"]:
+                for quote in qa_answer["evidence"]:
+                    st.text(quote)
+            else:
+                st.info("没有可支持的原文引文。")
+            st.caption(f"不确定性：{qa_answer['uncertainty'] or '未说明'}")
+            if dialogue.package_hint(st.session_state):
+                st.caption(f"当前包裹线索：{dialogue.package_hint(st.session_state)}")
+            st.caption(
+                f"对应资料：#{qa_record['id']} · {qa_record['station']}"
+                f" · 来源：{SOURCE_LABELS.get(qa_record['source'], qa_record['source'])}"
+            )
+            with st.expander("查看本次回答对应的完整原文"):
+                st.text(qa_record["raw_text"])
 
 # ── 待取件列表（按驿站分组） ──
 st.subheader("📍 待取件包裹")
