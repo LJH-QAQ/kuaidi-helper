@@ -14,6 +14,7 @@ from sqlalchemy.orm import sessionmaker
 
 from core import dialogue, qa
 from database import Base, Package
+from services import list_qa_history, save_qa_history
 
 
 class DialogueStateTests(unittest.TestCase):
@@ -294,6 +295,74 @@ class DialogueRequestTests(unittest.TestCase):
         with patch.object(qa, "_get_client_and_model", return_value=(client, "mock")):
             with self.assertRaisesRegex(qa.QAError, "不属于原文"):
                 qa.answer_from_document(self.record_id, "什么时候到？")
+
+
+class QAHistoryStoreTests(unittest.TestCase):
+    """问答留档：只记录有引文的成功回答，并按资料取最近两轮。"""
+
+    def setUp(self):
+        self.temp_dir = TemporaryDirectory()
+        db_path = Path(self.temp_dir.name) / "history.db"
+        self.engine = create_engine(
+            f"sqlite:///{db_path.as_posix()}",
+            connect_args={"check_same_thread": False},
+        )
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(
+            autocommit=False,
+            autoflush=False,
+            bind=self.engine,
+        )
+
+    def tearDown(self):
+        self.engine.dispose()
+        self.temp_dir.cleanup()
+
+    def test_keeps_latest_two_rounds_in_order(self):
+        with self.Session() as db:
+            for index in range(3):
+                saved = save_qa_history(
+                    db,
+                    5,
+                    f"问题{index}",
+                    {
+                        "answer": f"答案{index}",
+                        "evidence": [f"答案{index}"],
+                        "uncertainty": "",
+                    },
+                )
+                self.assertIsNotNone(saved)
+
+            rows = list_qa_history(db, 5, limit=2)
+
+            self.assertEqual([row.question for row in rows], ["问题1", "问题2"])
+            self.assertEqual([row.answer for row in rows], ["答案1", "答案2"])
+
+    def test_answer_without_evidence_is_not_saved(self):
+        with self.Session() as db:
+            saved = save_qa_history(
+                db,
+                5,
+                "空证据",
+                {"answer": "无法从这份原文确认", "evidence": [], "uncertainty": ""},
+            )
+
+            self.assertIsNone(saved)
+            self.assertEqual(list_qa_history(db, 5), [])
+
+    def test_history_is_scoped_to_package(self):
+        with self.Session() as db:
+            for package_id in (5, 6):
+                save_qa_history(
+                    db,
+                    package_id,
+                    f"资料{package_id}",
+                    {"answer": "3日内", "evidence": ["3日内"], "uncertainty": ""},
+                )
+
+            rows = list_qa_history(db, 5, limit=2)
+
+            self.assertEqual([row.question for row in rows], ["资料5"])
 
 
 if __name__ == "__main__":

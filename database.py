@@ -47,6 +47,20 @@ class Package(Base):
     completed_at = Column(DateTime, nullable=True, comment="取件完成时间")
 
 
+class QAHistory(Base):
+    """问答留档模型：每次有原文引文的成功问答存一条"""
+    __tablename__ = "qa_history"
+
+    id = Column(Integer, primary_key=True, index=True)
+    package_id = Column(Integer, nullable=False, index=True, comment="对应快递资料 id")
+    question = Column(Text, nullable=False, comment="用户问题")
+    answer = Column(Text, nullable=False, comment="模型回答")
+    evidence = Column(Text, nullable=False, default="", comment="原文引文（JSON 列表）")
+    uncertainty = Column(Text, nullable=False, default="", comment="不确定性说明")
+    package_hint = Column(String(128), nullable=False, default="", comment="当前包裹线索")
+    created_at = Column(DateTime, default=datetime.utcnow, comment="记录创建时间")
+
+
 def init_db():
     """建表（首次运行或模型变更时调用）"""
     Base.metadata.create_all(bind=engine)

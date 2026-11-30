@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from core.excel_importer import IMPORT_FIELDS, validate_rows
 from core.models import validate_result
 from core.prompts import SMS_PARSE_PROMPT, VISION_PARSE_PROMPT
-from database import Package
+from database import Package, QAHistory
 from schemas import (
     ParsedPackage,
     PackageResponse,
@@ -288,6 +288,44 @@ def delete_package(db: Session, package_id: int) -> bool:
         db.commit()
         return True
     return False
+
+
+def save_qa_history(
+    db: Session,
+    package_id: int,
+    question: str,
+    answer: dict,
+    package_hint: str = "",
+) -> QAHistory | None:
+    """成功问答留档；没有原文引文的回答不入库，避免把猜测记成事实。"""
+    evidence = answer.get("evidence") or []
+    if not evidence:
+        return None
+
+    row = QAHistory(
+        package_id=package_id,
+        question=question,
+        answer=answer.get("answer", ""),
+        evidence=json.dumps(evidence, ensure_ascii=False),
+        uncertainty=answer.get("uncertainty", ""),
+        package_hint=package_hint or "",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def list_qa_history(db: Session, package_id: int, limit: int = 2) -> list[QAHistory]:
+    """按时间正序返回某份资料最近的 limit 轮问答，便于直接展示。"""
+    rows = (
+        db.query(QAHistory)
+        .filter(QAHistory.package_id == package_id)
+        .order_by(QAHistory.id.desc())
+        .limit(limit)
+        .all()
+    )
+    return list(reversed(rows))
 
 
 def group_by_station(packages: list[Package]) -> dict[str, list[PackageResponse]]:
