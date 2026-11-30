@@ -498,46 +498,57 @@ with tab_pickup:
     else:
         groups = group_by_station(pending)
         for station_name, packages in groups.items():
-            st.markdown(f"**📍 {station_name}** · 共 {len(packages)} 件")
-            for pkg in packages:
-                with st.container(border=True):
-                    info_col, action_col = st.columns([3, 1], vertical_alignment="center")
+            open_key = f"station_open_{station_name}"
+            st.session_state.setdefault(open_key, True)
+            head_col, toggle_col = st.columns([5, 1], vertical_alignment="center")
+            head_col.markdown(f"**📍 {station_name}** · 共 {len(packages)} 件")
+            if toggle_col.button(
+                "收起" if st.session_state[open_key] else "展开",
+                key=f"toggle_{station_name}",
+            ):
+                st.session_state[open_key] = not st.session_state[open_key]
+                st.rerun()
 
-                    with info_col:
-                        st.markdown(f"### 取件码 `{pkg.pickup_code}`")
-                        details = []
-                        if pkg.tracking_number != MISSING:
-                            details.append(f"编号 {pkg.tracking_number}")
-                        if pkg.recipient != MISSING:
-                            details.append(f"收件人 {pkg.recipient}")
-                        if pkg.deadline != MISSING:
-                            details.append(f"时限 {pkg.deadline}")
-                        st.caption(" ｜ ".join(details) if details else "无附加信息")
-                        st.caption(f"来源：{SOURCE_LABELS.get(pkg.source, pkg.source)}")
+            if st.session_state[open_key]:
+                for pkg in packages:
+                    with st.container(border=True):
+                        info_col, action_col = st.columns([3, 1], vertical_alignment="center")
 
-                    with action_col:
-                        if st.button(
-                            "已取件",
-                            key=f"complete_{pkg.id}",
-                            type="primary",
-                            use_container_width=True,
-                        ):
-                            with get_db() as db:
-                                complete_package(db, pkg.id)
-                            flash("success", f"✅ 已取件：{pkg.pickup_code}")
-                            st.rerun()
+                        with info_col:
+                            st.markdown(f"### 取件码 `{pkg.pickup_code}`")
+                            details = []
+                            if pkg.tracking_number != MISSING:
+                                details.append(f"编号 {pkg.tracking_number}")
+                            if pkg.recipient != MISSING:
+                                details.append(f"收件人 {pkg.recipient}")
+                            if pkg.deadline != MISSING:
+                                details.append(f"时限 {pkg.deadline}")
+                            st.caption(" ｜ ".join(details) if details else "无附加信息")
+                            st.caption(f"来源：{SOURCE_LABELS.get(pkg.source, pkg.source)}")
 
-                        with st.popover("删除"):
-                            st.write(f"确定删除「{pkg.pickup_code}」这条记录吗？")
+                        with action_col:
                             if st.button(
-                                "确认删除",
-                                key=f"delete_{pkg.id}",
+                                "已取件",
+                                key=f"complete_{pkg.id}",
                                 type="primary",
+                                use_container_width=True,
                             ):
                                 with get_db() as db:
-                                    delete_package(db, pkg.id)
-                                flash("success", f"已删除：{pkg.pickup_code}")
+                                    complete_package(db, pkg.id)
+                                flash("success", f"✅ 已取件：{pkg.pickup_code}")
                                 st.rerun()
+
+                            with st.popover("删除"):
+                                st.write(f"确定删除「{pkg.pickup_code}」这条记录吗？")
+                                if st.button(
+                                    "确认删除",
+                                    key=f"delete_{pkg.id}",
+                                    type="primary",
+                                ):
+                                    with get_db() as db:
+                                        delete_package(db, pkg.id)
+                                    flash("success", f"已删除：{pkg.pickup_code}")
+                                    st.rerun()
 
     # ── 搜索与原文问答：搜索条件、候选结果、所选资料和提问放在同一区 ──
     st.divider()
@@ -629,13 +640,25 @@ with tab_pickup:
                         "保存时间："
                         + (pkg.created_at.strftime("%Y-%m-%d %H:%M") if pkg.created_at else "-")
                     )
+                    if isinstance(pkg.raw_text, str) and pkg.raw_text.strip():
+                        if st.session_state.get(dialogue.RECORD_KEY) == pkg.id:
+                            st.caption("✅ 当前提问资料")
+                        elif st.button(
+                            "用这份资料提问",
+                            key=f"ask_record_{pkg.id}",
+                            use_container_width=True,
+                        ):
+                            st.session_state[dialogue.RECORD_KEY] = pkg.id
+                            on_record_change()
+                            st.rerun()
+                    else:
+                        st.caption("这条资料没有原文，暂不能提问。")
 
     # ── 原文问答：只有点击“回答”才调用模型；T09 增加连续追问上下文 ──
-    st.divider()
-    st.subheader("💬 原文问答")
+    st.markdown("**💬 接着问这份资料**")
     st.caption(
-        "选择一条带原文的已保存资料；回答会附上原文引文，方便核对。"
-        "可以直接追问，也可以对候选资料列表说“第二个呢？”。"
+        "在上方候选里点「用这份资料提问」；回答会附上原文引文，方便核对。"
+        "选中后可以直接追问，也可以对候选资料列表说“第二个呢？”。"
     )
     qa_packages = [
         p for p in all_packages
@@ -660,7 +683,7 @@ with tab_pickup:
             st.session_state.pop(dialogue.HINT_KEY, None)
 
         # 上一轮按钮留下的动作必须在控件实例化前处理，
-        # 这样“第二个呢？”才能真正改写选择框，而不是让控件和程序状态各指一份。
+        # 这样“第二个呢？”才能真正改写当前资料，而不是让控件和程序状态各指一份。
         pending_action = st.session_state.pop(dialogue.ACTION_KEY, None)
         if pending_action:
             run_dialogue_action(pending_action, qa_by_id)
@@ -720,18 +743,10 @@ with tab_pickup:
             elif current_pending == dialogue.PENDING_PACKAGE:
                 st.info("请说出这份资料里的取件码或快递编号，我在当前原文中核对后再继续。")
 
-            if st.session_state.get(dialogue.SCOPE_KEY) != dialogue.SCOPE_LIST:
-                st.selectbox(
-                    "选择快递资料",
-                    options=list(qa_by_id),
-                    format_func=lambda record_id: (
-                        f"#{record_id} · {qa_by_id[record_id].station}"
-                        f" · {qa_by_id[record_id].pickup_code}"
-                        f" · {SOURCE_LABELS.get(qa_by_id[record_id].source, qa_by_id[record_id].source)}"
-                    ),
-                    key=dialogue.RECORD_KEY,
-                    on_change=on_record_change,
-                )
+            if dialogue.scope(st.session_state) == dialogue.SCOPE_RECORD:
+                current_record = qa_by_id.get(st.session_state.get(dialogue.RECORD_KEY))
+                if current_record is None:
+                    st.info("还没有选中资料：请在上方候选结果里点「用这份资料提问」。")
 
             if dialogue.scope(st.session_state) == dialogue.SCOPE_LIST:
                 question_label = "对候选资料列表说一句"
@@ -1128,36 +1143,23 @@ with tab_manage:
                             st.session_state["excel_import_result"] = result
                             st.rerun()
 
-    # ── 历史资料：已取件历史 + 全部记录留档（只读） ──
+    # ── 历史资料：全部记录合并成一张表，用状态筛选（只读） ──
     with tab_history:
-        st.markdown(f"**📜 已取件历史（{len(completed)} 条）**")
-        if not completed:
-            st.caption("暂无记录")
+        status_filter = st.radio(
+            "记录状态",
+            ["全部", "待取件", "已取件"],
+            horizontal=True,
+            key="history_status_filter",
+        )
+        if status_filter == "待取件":
+            history_records = pending
+        elif status_filter == "已取件":
+            history_records = completed
         else:
-            st.dataframe(
-                [
-                    {
-                        "取件码": p.pickup_code,
-                        "驿站": p.station,
-                        "收件人": p.recipient,
-                        "快递编号": p.tracking_number,
-                        "取件时限": p.deadline,
-                        "来源": SOURCE_LABELS.get(p.source, p.source),
-                        "完成时间": (
-                            p.completed_at.strftime("%Y-%m-%d %H:%M")
-                            if p.completed_at
-                            else "-"
-                        ),
-                    }
-                    for p in completed
-                ],
-                width="stretch",
-                hide_index=True,
-            )
+            history_records = all_packages
 
-        st.divider()
-        st.markdown(f"**📚 资料库（全部记录 {len(all_packages)} 条）**")
-        if not all_packages:
+        st.markdown(f"**📚 历史资料（{status_filter} {len(history_records)} 条）**")
+        if not history_records:
             st.caption("暂无记录")
         else:
             st.dataframe(
@@ -1166,6 +1168,7 @@ with tab_manage:
                         "编号": p.id,
                         "驿站": p.station,
                         "取件码": p.pickup_code,
+                        "收件人": p.recipient,
                         "状态": STATUS_LABELS.get(p.status, p.status),
                         "来源": SOURCE_LABELS.get(p.source, p.source),
                         "保存时间": (
@@ -1173,15 +1176,20 @@ with tab_manage:
                             if p.created_at
                             else "-"
                         ),
+                        "完成时间": (
+                            p.completed_at.strftime("%Y-%m-%d %H:%M")
+                            if p.completed_at
+                            else "-"
+                        ),
                     }
-                    for p in all_packages
+                    for p in history_records
                 ],
                 width="stretch",
                 hide_index=True,
             )
 
             st.markdown("**点开一条记录可查看完整内容：**")
-            for p in all_packages:
+            for p in history_records:
                 with st.expander(
                     f"#{p.id} · {p.station} · {p.pickup_code}"
                     f" · {STATUS_LABELS.get(p.status, p.status)}"

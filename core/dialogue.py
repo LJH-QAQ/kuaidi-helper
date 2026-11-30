@@ -121,7 +121,7 @@ def select_record(state, record_id) -> None:
 
 
 def on_record_change(state) -> None:
-    """页面选择框换了一条资料时的清理（与程序内切换使用同一套规则）。"""
+    """页面换了一条资料时的清理（与程序内切换使用同一套规则）。"""
     state[SCOPE_KEY] = SCOPE_RECORD
     clear_answer(state)
     clear_history(state)
