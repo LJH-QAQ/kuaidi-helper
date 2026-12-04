@@ -5,7 +5,7 @@
 import base64
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -20,8 +20,6 @@ from database import Package, QAHistory
 from schemas import (
     ParsedPackage,
     PackageResponse,
-    SOURCE_IMAGE,
-    SOURCE_AI_SMS,
     SOURCE_MANUAL,
     STATUS_PENDING,
     STATUS_COMPLETED,
@@ -57,7 +55,7 @@ FIELDS = {
     "deadline": "取件时限",
 }
 MISSING = "未提及"
-CORE_FIELDS = ("tracking_number", "station", "recipient", "pickup_code")  # 取件必需
+CORE_FIELDS = ("station", "pickup_code")  # 保存必需：驿站 + 取件码
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -143,6 +141,91 @@ def check_missing_fields(parsed: ParsedPackage) -> list[str]:
         if getattr(parsed, key) == MISSING:
             lacks.append(FIELDS[key])
     return lacks
+
+
+# ═══════════════════════════════════════════════════════════════
+# 时间与滞留：库里的 UTC 时间统一转本地，并计算待取件滞留时长
+# ═══════════════════════════════════════════════════════════════
+
+_LOCAL_TZ = datetime.now().astimezone().tzinfo
+STALE_AFTER = timedelta(hours=24)
+
+
+def as_local(value: datetime | None) -> datetime | None:
+    """数据库存的是 UTC 朴素时间，展示和比较前统一转成本机时区。"""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(_LOCAL_TZ)
+
+
+def format_local(value: datetime | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
+    """按本地时区格式化时间；空值显示为 -。"""
+    local = as_local(value)
+    return local.strftime(fmt) if local else "-"
+
+
+def format_duration(delta: timedelta | None) -> str:
+    """把时长写成“N 天 N 小时”或“N 小时 N 分钟”。"""
+    if delta is None:
+        return "-"
+    total_minutes = max(int(delta.total_seconds() // 60), 0)
+    days, rest = divmod(total_minutes, 24 * 60)
+    hours, minutes = divmod(rest, 60)
+    if days:
+        return f"{days} 天 {hours} 小时"
+    if hours:
+        return f"{hours} 小时 {minutes} 分钟"
+    return f"{minutes} 分钟"
+
+
+def arrival_at(pkg) -> datetime | None:
+    """入库时间：arrival_time 优先，旧数据缺失时回退到创建时间。"""
+    return as_local(
+        getattr(pkg, "arrival_time", None) or getattr(pkg, "created_at", None)
+    )
+
+
+def pickup_at(pkg) -> datetime | None:
+    """取件时间；未取件时为 None。"""
+    return as_local(getattr(pkg, "completed_at", None))
+
+
+def aging_info(pkg, now: datetime | None = None) -> tuple[timedelta | None, bool]:
+    """返回 (滞留时长, 是否超过 24 小时)；已取件不算滞留。"""
+    if getattr(pkg, "status", None) == STATUS_COMPLETED:
+        return None, False
+    start = arrival_at(pkg)
+    if start is None:
+        return None, False
+    current = as_local(now) or datetime.now(_LOCAL_TZ)
+    elapsed = current - start
+    return elapsed, elapsed > STALE_AFTER
+
+
+def pending_sort_key(pkg, now: datetime | None = None):
+    """待取件按入库时间从早到晚排，缺失时间的排最后。"""
+    start = arrival_at(pkg)
+    return (start is None, start.timestamp() if start else float("inf"))
+
+
+def find_duplicate(
+    db: Session,
+    tracking_number: str,
+    pickup_code: str,
+    exclude_id: int | None = None,
+):
+    """按编号 + 取件码查重；编号为“未提及”时不参与去重。"""
+    if tracking_number == MISSING or not tracking_number or not pickup_code:
+        return None
+    query = db.query(Package).filter(
+        Package.tracking_number == tracking_number,
+        Package.pickup_code == pickup_code,
+    )
+    if exclude_id is not None:
+        query = query.filter(Package.id != exclude_id)
+    return query.order_by(Package.id.desc()).first()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -335,38 +418,3 @@ def group_by_station(packages: list[Package]) -> dict[str, list[PackageResponse]
         station = pkg.station or MISSING
         groups.setdefault(station, []).append(PackageResponse.model_validate(pkg))
     return groups
-
-
-# ═══════════════════════════════════════════════════════════════
-# 便捷函数：一条调用完成「AI 解析 + 入库」
-# ═══════════════════════════════════════════════════════════════
-
-def save_from_sms(db: Session, sms_text: str) -> tuple[Package, ParsedPackage]:
-    """入口二 AI 模式：解析短信 → 入库"""
-    parsed = parse_sms(sms_text)
-    pkg = create_package(
-        db=db,
-        tracking_number=parsed.tracking_number,
-        station=parsed.station,
-        pickup_code=parsed.pickup_code,
-        recipient=parsed.recipient,
-        deadline=parsed.deadline,
-        source=SOURCE_AI_SMS,
-        raw_text=sms_text,
-    )
-    return pkg, parsed
-
-
-def save_from_image(db: Session, image_bytes: bytes, mime_type: str = "image/jpeg") -> tuple[Package, ParsedPackage]:
-    """入口一：识别图片 → 入库"""
-    parsed = recognize_image(image_bytes, mime_type)
-    pkg = create_package(
-        db=db,
-        tracking_number=parsed.tracking_number,
-        station=parsed.station,
-        pickup_code=parsed.pickup_code,
-        recipient=parsed.recipient,
-        deadline=parsed.deadline,
-        source=SOURCE_IMAGE,
-    )
-    return pkg, parsed

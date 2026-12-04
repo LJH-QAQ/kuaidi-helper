@@ -9,8 +9,10 @@ T04 流程：AI 解析/识别先出预览并留底原始结果，人工核对修
 点「确认并保存入库」；修改、确认、取消都不会重新请求 AI，
 页面上只有「解析预览 / 识别预览」按钮会调用模型。
 """
+import calendar as pycalendar
 import hashlib
 import os
+from datetime import date, datetime
 
 import streamlit as st
 
@@ -28,9 +30,17 @@ try:
         list_packages,
         search_packages,
         complete_package,
+        update_package,
         delete_package,
         group_by_station,
         check_missing_fields,
+        arrival_at,
+        pickup_at,
+        aging_info,
+        format_duration,
+        format_local,
+        pending_sort_key,
+        find_duplicate,
         FIELDS,
         MISSING,
         ModelCallError,
@@ -133,45 +143,36 @@ def apply_page_style() -> None:
             backdrop-filter: blur(8px);
         }
         .stButton > button[kind="primary"] { border-radius: 10px; }
-        .bg-deco {
-            position: fixed;
-            inset: 0;
-            pointer-events: none;
-            user-select: none;
-            z-index: -1;
+        .cal-grid {
+            display: grid;
+            grid-template-columns: repeat(7, 1fr);
+            gap: 6px;
         }
-        .bg-deco span {
-            position: absolute;
-            line-height: 1;
-            opacity: .22;
-            filter: drop-shadow(0 6px 10px rgba(15, 23, 42, .08));
-            animation: deco-float 7s ease-in-out infinite alternate;
+        .cal-head {
+            text-align: center;
+            font-size: .78rem;
+            color: #64748b;
+            padding: 2px 0;
         }
-        .bg-deco .d1 { left: 2.5%; top: 20%; font-size: 56px; rotate: -8deg; }
-        .bg-deco .d2 { right: 2%; top: 14%; font-size: 52px; rotate: 7deg; animation-delay: -2s; }
-        .bg-deco .d3 { left: 3%; bottom: 12%; font-size: 46px; rotate: 5deg; animation-delay: -4s; }
-        .bg-deco .d4 { right: 2.5%; bottom: 16%; font-size: 50px; rotate: -6deg; animation-delay: -1s; }
-        .bg-deco .d5 { left: 1.2%; top: 52%; font-size: 32px; rotate: 10deg; animation-delay: -3s; }
-        .bg-deco .d6 { right: 1.2%; top: 55%; font-size: 34px; rotate: -10deg; animation-delay: -5s; }
-        @keyframes deco-float {
-            from { translate: 0 0; }
-            to { translate: 0 -8px; }
+        .cal-cell {
+            min-height: 64px;
+            border: 1px solid rgba(37, 99, 235, .14);
+            border-radius: 10px;
+            padding: 6px 8px;
+            background: rgba(255, 255, 255, .85);
         }
-        @media (max-width: 1250px) {
-            .bg-deco { display: none; }
+        .cal-cell.empty {
+            border: none;
+            background: transparent;
         }
-        @media (prefers-reduced-motion: reduce) {
-            .bg-deco span { animation: none; }
+        .cal-cell.stale {
+            border-color: rgba(220, 38, 38, .55);
+            background: rgba(254, 242, 242, .92);
         }
+        .cal-day { font-weight: 600; font-size: .82rem; color: #0f172a; }
+        .cal-line { margin-top: 2px; font-size: .72rem; color: #2563eb; }
+        .cal-stale { margin-top: 2px; font-size: .72rem; color: #dc2626; }
         </style>
-        <div class="bg-deco" aria-hidden="true">
-            <span class="d1">📦</span>
-            <span class="d2">🚚</span>
-            <span class="d3">📮</span>
-            <span class="d4">🛵</span>
-            <span class="d5">✉️</span>
-            <span class="d6">🏪</span>
-        </div>
         """,
         unsafe_allow_html=True,
     )
@@ -440,8 +441,26 @@ def confirm_and_save(
         st.error(f"确认结果不合格：{e}")
         return
 
+    # 图片没有可保存的原始文本，存一份标注过的识别结果，供搜索和问答追溯
+    if source == SOURCE_IMAGE and not raw_text:
+        raw_text = "【图片识别结果，非截图原文】\n" + "\n".join(
+            f"{FIELDS[key]}：{confirmed[key]}" for key in FIELDS
+        )
+
     try:
         with get_db() as db:
+            duplicate = find_duplicate(
+                db, confirmed["tracking_number"], confirmed["pickup_code"]
+            )
+            if duplicate is not None:
+                st.warning(
+                    f"已存在相同记录 #{duplicate.id}："
+                    f"{duplicate.station} · {duplicate.pickup_code}"
+                    f"（{format_local(arrival_at(duplicate))} 入库，"
+                    f"{STATUS_LABELS.get(duplicate.status, duplicate.status)}），"
+                    "本次未保存。"
+                )
+                return
             pkg = create_package(db=db, source=source, raw_text=raw_text, **confirmed)
     except Exception as e:
         st.error(f"保存失败：{e}")
@@ -454,13 +473,94 @@ def confirm_and_save(
     st.rerun()
 
 
+def calendar_counts(packages) -> tuple[dict, dict]:
+    """按本地日期汇总入库与取件数量，供日历格子使用。"""
+    arrivals: dict = {}
+    pickups: dict = {}
+    for pkg in packages:
+        arrived = arrival_at(pkg)
+        if arrived is not None:
+            arrivals[arrived.date()] = arrivals.get(arrived.date(), 0) + 1
+        picked = pickup_at(pkg)
+        if picked is not None:
+            pickups[picked.date()] = pickups.get(picked.date(), 0) + 1
+    return arrivals, pickups
+
+
+def render_record_detail(pkg, *, askable: bool = False) -> None:
+    """统一的资料详情：五字段、来源时间与原文，搜索和历史共用。"""
+    st.markdown(f"**快递编号：** {pkg.tracking_number}")
+    st.markdown(f"**完整驿站：** {pkg.station}")
+    st.markdown(f"**取件码：** {pkg.pickup_code}")
+    st.caption(
+        f"来源：{SOURCE_LABELS.get(pkg.source, pkg.source)}"
+        f" ｜ 状态：{STATUS_LABELS.get(pkg.status, pkg.status)}"
+        f" ｜ 入库时间：{format_local(arrival_at(pkg))}"
+        f" ｜ 取件时间：{format_local(pickup_at(pkg))}"
+    )
+    st.table([{"字段": FIELDS[key], "内容": getattr(pkg, key)} for key in FIELDS])
+    st.markdown("**查看原文：**")
+    st.text(pkg.raw_text or "未记录（手动录入或图片识别没有原文）")
+    if not askable:
+        return
+    if isinstance(pkg.raw_text, str) and pkg.raw_text.strip():
+        if st.session_state.get(dialogue.RECORD_KEY) == pkg.id:
+            st.caption("✅ 当前提问资料")
+        elif st.button(
+            "用这份资料提问",
+            key=f"ask_record_{pkg.id}",
+            use_container_width=True,
+        ):
+            st.session_state[dialogue.RECORD_KEY] = pkg.id
+            on_record_change()
+            st.rerun()
+    else:
+        st.caption("这条资料没有原文，暂不能提问。")
+
+
+def render_extraction_review(
+    parsed,
+    *,
+    prefix: str,
+    source: str,
+    raw_text: str | None,
+    blocked: bool,
+    warning: str,
+    source_caption: str,
+    result_title: str,
+) -> None:
+    """图片和短信共用的人工校对、确认与取消区。"""
+    if warning:
+        st.warning(warning)
+    with st.expander(result_title):
+        st.caption(source_caption)
+        render_parsed(parsed)
+    st.markdown("**请核对并修改以下字段，再点「确认并保存入库」：**")
+    edited = render_edit_fields(parsed, prefix, disabled=blocked)
+
+    col_save, col_cancel = st.columns(2)
+    if col_save.button(
+        "确认并保存入库",
+        type="primary",
+        disabled=blocked,
+        key=f"{prefix}_confirm_save",
+    ):
+        confirm_and_save(edited, source=source, raw_text=raw_text, prefix=prefix)
+    if col_cancel.button("取消本次结果", key=f"{prefix}_cancel_result"):
+        st.session_state.pop(f"{prefix}_parsed", None)
+        st.session_state.pop(f"{prefix}_source_ref", None)
+        st.session_state.pop(f"{prefix}_extract_failed", None)
+        clear_edit_fields(prefix)
+        st.rerun()
+
+
 # ── 顶部标题横幅与视图切换 ──
 st.markdown(
     """
     <div class="hero">
       <h2>📦 快递取件助手</h2>
-      <p>上排切换「取件视图 / 资料管理视图」：取件视图先看待取包裹、再搜原文；
-      资料管理视图负责录入和导入。切换只改变显示，搜索条件和问答都会保留。</p>
+      <p>上排切换「取件视图 / 日历与统计 / 资料管理视图」：取件视图先看待取包裹、再搜原文；
+      日历视图看入库与取件分布；资料管理视图负责录入和导入。切换只改变显示，搜索条件和问答都会保留。</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -482,12 +582,14 @@ except Exception as e:
     st.error(f"读取失败：{e}")
     st.stop()
 
-stat_pending, stat_completed = st.columns(2)
-stat_pending.metric("待取件", len(pending))
-stat_completed.metric("已取件", len(completed))
+st.markdown(
+    f"**待取件 {len(pending)} 件 · 已取件 {len(completed)} 件 · 共 {len(all_packages)} 件**"
+)
 
 
-tab_pickup, tab_manage = st.tabs(["📦 取件视图", "🗂 资料管理视图"])
+tab_pickup, tab_calendar, tab_manage = st.tabs(
+    ["📦 取件视图", "📅 日历与统计", "🗂 资料管理视图"]
+)
 
 with tab_pickup:
     # ── 取件视图：先看到待取件包裹，再搜索和核对原文 ──
@@ -496,7 +598,11 @@ with tab_pickup:
     if not pending:
         st.info("暂无待取件包裹 🎉")
     else:
-        groups = group_by_station(pending)
+        pending_sorted = sorted(pending, key=pending_sort_key)
+        stale_count = sum(1 for pkg in pending_sorted if aging_info(pkg)[1])
+        if stale_count:
+            st.warning(f"有 {stale_count} 件包裹已滞留超过 24 小时，已排在最前面。")
+        groups = group_by_station(pending_sorted)
         for station_name, packages in groups.items():
             open_key = f"station_open_{station_name}"
             st.session_state.setdefault(open_key, True)
@@ -516,6 +622,16 @@ with tab_pickup:
 
                         with info_col:
                             st.markdown(f"### 取件码 `{pkg.pickup_code}`")
+                            arrived = arrival_at(pkg)
+                            elapsed, stale = aging_info(pkg)
+                            if arrived is not None:
+                                aging_text = f"入库 {arrived:%m-%d %H:%M}"
+                                if elapsed is not None:
+                                    aging_text += f" · 已滞留 {format_duration(elapsed)}"
+                                if stale:
+                                    st.markdown(f":red[{aging_text}]")
+                                else:
+                                    st.caption(aging_text)
                             details = []
                             if pkg.tracking_number != MISSING:
                                 details.append(f"编号 {pkg.tracking_number}")
@@ -537,6 +653,78 @@ with tab_pickup:
                                     complete_package(db, pkg.id)
                                 flash("success", f"✅ 已取件：{pkg.pickup_code}")
                                 st.rerun()
+
+                            with st.popover("编辑", use_container_width=True):
+                                with st.form(f"edit_form_{pkg.id}"):
+                                    edit_tracking = st.text_input(
+                                        "快递编号",
+                                        pkg.tracking_number,
+                                        key=f"edit_tracking_{pkg.id}",
+                                    )
+                                    edit_station = st.text_input(
+                                        "驿站",
+                                        pkg.station,
+                                        key=f"edit_station_{pkg.id}",
+                                    )
+                                    edit_recipient = st.text_input(
+                                        "收件人",
+                                        pkg.recipient,
+                                        key=f"edit_recipient_{pkg.id}",
+                                    )
+                                    edit_pickup = st.text_input(
+                                        "取件码",
+                                        pkg.pickup_code,
+                                        key=f"edit_pickup_{pkg.id}",
+                                    )
+                                    edit_deadline = st.text_input(
+                                        "取件时限",
+                                        pkg.deadline,
+                                        key=f"edit_deadline_{pkg.id}",
+                                    )
+                                    submitted = st.form_submit_button(
+                                        "保存修改",
+                                        type="primary",
+                                        use_container_width=True,
+                                    )
+                                if submitted:
+                                    updated = {
+                                        "tracking_number": edit_tracking.strip() or MISSING,
+                                        "station": edit_station.strip() or MISSING,
+                                        "recipient": edit_recipient.strip() or MISSING,
+                                        "pickup_code": edit_pickup.strip() or MISSING,
+                                        "deadline": edit_deadline.strip() or MISSING,
+                                    }
+                                    if (
+                                        updated["station"] == MISSING
+                                        or updated["pickup_code"] == MISSING
+                                    ):
+                                        st.error("快递驿站和取件码是必填项，请补全后再保存。")
+                                    else:
+                                        try:
+                                            validate_result(updated)
+                                        except ResultFormatError as exc:
+                                            st.error(f"修改结果不合格：{exc}")
+                                        else:
+                                            with get_db() as db:
+                                                duplicate = find_duplicate(
+                                                    db,
+                                                    updated["tracking_number"],
+                                                    updated["pickup_code"],
+                                                    exclude_id=pkg.id,
+                                                )
+                                                if duplicate is not None:
+                                                    st.warning(
+                                                        f"已存在相同记录 #{duplicate.id}："
+                                                        f"{duplicate.station} · "
+                                                        f"{duplicate.pickup_code}，未保存修改。"
+                                                    )
+                                                else:
+                                                    update_package(db, pkg.id, **updated)
+                                                    flash(
+                                                        "success",
+                                                        f"已更新：{updated['pickup_code']}",
+                                                    )
+                                                    st.rerun()
 
                             with st.popover("删除"):
                                 st.write(f"确定删除「{pkg.pickup_code}」这条记录吗？")
@@ -607,7 +795,7 @@ with tab_pickup:
         st.markdown(f"**候选资料：{len(results)} 条**")
         st.caption("同一列从同一条左边线开始，方便逐行核对；点开一条可查看完整字段和原文。")
         if not results:
-            st.info("没有匹配的快递资料")
+            st.info("没有匹配的快递资料。可以缩短关键词，或清空驿站条件后再搜索。")
         else:
             st.dataframe(
                 [
@@ -626,39 +814,13 @@ with tab_pickup:
             )
             for pkg in results:
                 with st.expander(f"#{pkg.id} · {pkg.station} · {pkg.pickup_code}"):
-                    st.markdown(f"**快递编号：** {pkg.tracking_number}")
-                    st.markdown(f"**完整驿站：** {pkg.station}")
-                    st.markdown(f"**取件码：** {pkg.pickup_code}")
-                    st.caption(
-                        f"来源：{SOURCE_LABELS.get(pkg.source, pkg.source)}"
-                        f" ｜ 状态：{STATUS_LABELS.get(pkg.status, pkg.status)}"
-                    )
-                    st.table([{"字段": FIELDS[key], "内容": getattr(pkg, key)} for key in FIELDS])
-                    st.markdown("**查看原文：**")
-                    st.text(pkg.raw_text or "未记录（手动录入或图片识别没有原文）")
-                    st.caption(
-                        "保存时间："
-                        + (pkg.created_at.strftime("%Y-%m-%d %H:%M") if pkg.created_at else "-")
-                    )
-                    if isinstance(pkg.raw_text, str) and pkg.raw_text.strip():
-                        if st.session_state.get(dialogue.RECORD_KEY) == pkg.id:
-                            st.caption("✅ 当前提问资料")
-                        elif st.button(
-                            "用这份资料提问",
-                            key=f"ask_record_{pkg.id}",
-                            use_container_width=True,
-                        ):
-                            st.session_state[dialogue.RECORD_KEY] = pkg.id
-                            on_record_change()
-                            st.rerun()
-                    else:
-                        st.caption("这条资料没有原文，暂不能提问。")
+                    render_record_detail(pkg, askable=True)
 
     # ── 原文问答：只有点击“回答”才调用模型；T09 增加连续追问上下文 ──
     st.markdown("**💬 接着问这份资料**")
     st.caption(
         "在上方候选里点「用这份资料提问」；回答会附上原文引文，方便核对。"
-        "选中后可以直接追问，也可以对候选资料列表说“第二个呢？”。"
+        "范围切换、连续追问和开启新话题收在「更多对话设置」里。"
     )
     qa_packages = [
         p for p in all_packages
@@ -705,48 +867,52 @@ with tab_pickup:
             ):
                 st.session_state[dialogue.SCOPE_KEY] = dialogue.SCOPE_RECORD
 
-            st.radio(
-                "谈论范围",
-                scope_options,
-                key=dialogue.SCOPE_KEY,
-                horizontal=True,
-                on_change=on_scope_change,
-            )
-
-            if dialogue.scope(st.session_state) == dialogue.SCOPE_LIST:
-                items = dialogue.candidates(st.session_state)
-                st.caption("本次候选资料（按页面显示顺序，第 2 项不一定是数据库 id=2）：")
+            current = qa_by_id.get(st.session_state.get(dialogue.RECORD_KEY))
+            if current is not None:
                 st.caption(
-                    " → ".join(
-                        f"{index}. {item['label']}"
-                        for index, item in enumerate(items, start=1)
-                    )
+                    f"当前谈论：#{current.id} · {current.station}"
+                    f" · 取件码 {current.pickup_code}"
                 )
-            else:
-                current = qa_by_id.get(st.session_state.get(dialogue.RECORD_KEY))
-                if current is not None:
-                    st.caption(
-                        f"当前谈论：#{current.id} · {current.station}"
-                        f" · 取件码 {current.pickup_code}"
-                    )
 
             current_pending = dialogue.pending(st.session_state)
-            if current_pending == dialogue.PENDING_SCOPE:
-                st.warning("你指的是搜索结果里的第二份资料，还是这份资料里的第二个包裹？")
-                col_list, col_package = st.columns(2)
-                if col_list.button("搜索结果里的第二份资料", key="t09_clarify_list"):
-                    st.session_state[dialogue.ACTION_KEY] = {"kind": "clarify_list"}
-                    st.rerun()
-                if col_package.button("这份资料里的第二个包裹", key="t09_clarify_package"):
-                    st.session_state[dialogue.ACTION_KEY] = {"kind": "clarify_package"}
-                    st.rerun()
-            elif current_pending == dialogue.PENDING_PACKAGE:
-                st.info("请说出这份资料里的取件码或快递编号，我在当前原文中核对后再继续。")
 
-            if dialogue.scope(st.session_state) == dialogue.SCOPE_RECORD:
-                current_record = qa_by_id.get(st.session_state.get(dialogue.RECORD_KEY))
-                if current_record is None:
+            with st.popover("⚙️ 更多对话设置"):
+                st.caption("默认只对当前资料提问；范围切换、澄清和开启新话题都在这里。")
+                st.radio(
+                    "谈论范围",
+                    scope_options,
+                    key=dialogue.SCOPE_KEY,
+                    horizontal=True,
+                    on_change=on_scope_change,
+                )
+
+                if dialogue.scope(st.session_state) == dialogue.SCOPE_LIST:
+                    items = dialogue.candidates(st.session_state)
+                    st.caption("本次候选资料（按页面显示顺序，第 2 项不一定是数据库 id=2）：")
+                    st.caption(
+                        " → ".join(
+                            f"{index}. {item['label']}"
+                            for index, item in enumerate(items, start=1)
+                        )
+                    )
+                elif current is None:
                     st.info("还没有选中资料：请在上方候选结果里点「用这份资料提问」。")
+
+                if current_pending == dialogue.PENDING_SCOPE:
+                    st.warning("你指的是搜索结果里的第二份资料，还是这份资料里的第二个包裹？")
+                    col_list, col_package = st.columns(2)
+                    if col_list.button("搜索结果里的第二份资料", key="t09_clarify_list"):
+                        st.session_state[dialogue.ACTION_KEY] = {"kind": "clarify_list"}
+                        st.rerun()
+                    if col_package.button("这份资料里的第二个包裹", key="t09_clarify_package"):
+                        st.session_state[dialogue.ACTION_KEY] = {"kind": "clarify_package"}
+                        st.rerun()
+                elif current_pending == dialogue.PENDING_PACKAGE:
+                    st.info("请说出这份资料里的取件码或快递编号，我在当前原文中核对后再继续。")
+
+                if st.button("开启新话题", key="t09_new_topic"):
+                    st.session_state[dialogue.ACTION_KEY] = {"kind": "new_topic"}
+                    st.rerun()
 
             if dialogue.scope(st.session_state) == dialogue.SCOPE_LIST:
                 question_label = "对候选资料列表说一句"
@@ -765,14 +931,13 @@ with tab_pickup:
                 on_change=clear_qa_result,
             )
 
-            col_ask, col_new = st.columns([2, 1])
-            ask_clicked = col_ask.button(
+            ask_clicked = st.button(
                 "回答",
                 key="qa_submit",
                 type="primary",
                 disabled=not qa_question.strip(),
+                use_container_width=True,
             )
-            new_topic_clicked = col_new.button("开启新话题", key="t09_new_topic")
 
             if ask_clicked:
                 st.session_state[dialogue.ACTION_KEY] = {
@@ -781,14 +946,12 @@ with tab_pickup:
                     "scope": dialogue.scope(st.session_state),
                 }
                 st.rerun()
-            if new_topic_clicked:
-                st.session_state[dialogue.ACTION_KEY] = {"kind": "new_topic"}
-                st.rerun()
 
             if st.session_state.get("qa_inputs_changed"):
                 st.info("资料或问题已修改，请重新提问。")
-            if st.session_state.get(dialogue.ERROR_KEY):
-                st.error(st.session_state[dialogue.ERROR_KEY])
+            qa_error = st.session_state.get(dialogue.ERROR_KEY)
+            if qa_error:
+                st.error(qa_error + "\n\n问题已保留，可直接点「回答」重试。")
 
             qa_result = st.session_state.get(dialogue.RESULT_KEY)
             if qa_result:
@@ -827,19 +990,177 @@ with tab_pickup:
                         for index, row in enumerate(recent_rounds, start=1):
                             st.markdown(
                                 f"**第 {index} 轮 · "
-                                f"{row.created_at.strftime('%Y-%m-%d %H:%M')}**"
+                                f"{format_local(row.created_at)}**"
                             )
                             st.markdown(f"问：{row.question}")
                             st.markdown(f"答：{row.answer}")
+                            try:
+                                evidence = (
+                                    json.loads(row.evidence) if row.evidence else []
+                                )
+                            except (TypeError, ValueError):
+                                evidence = []
+                            if not isinstance(evidence, list):
+                                evidence = []
+                            if evidence:
+                                st.markdown("原文引文：")
+                                for quote in evidence:
+                                    st.text(quote)
+                            else:
+                                st.caption("没有可支持的原文引文。")
+                            if row.uncertainty:
+                                st.caption(f"不确定性：{row.uncertainty}")
                             if row.package_hint:
                                 st.caption(f"包裹线索：{row.package_hint}")
                             if index < len(recent_rounds):
                                 st.divider()
 
+with tab_calendar:
+    st.subheader("📅 日历与统计")
+    st.caption("按年和月查看入库、取件数量；红色格子表示有包裹入库超过 24 小时仍未取。")
+
+    arrival_map, pickup_map = calendar_counts(all_packages)
+    timeline = [(pkg, arrival_at(pkg), pickup_at(pkg)) for pkg in all_packages]
+
+    record_dates = list(arrival_map) + list(pickup_map)
+    years = sorted({value.year for value in record_dates} | {datetime.now().year})
+    year_col, month_col = st.columns(2)
+    selected_year = year_col.selectbox(
+        "年份", years, index=len(years) - 1, key="calendar_year"
+    )
+    months_with_records = {
+        value.month for value in record_dates if value.year == selected_year
+    }
+    current_month = datetime.now().month
+    default_month = (
+        current_month
+        if current_month in months_with_records
+        else max(months_with_records, default=current_month)
+    )
+    selected_month = month_col.selectbox(
+        "月份",
+        list(range(1, 13)),
+        index=default_month - 1,
+        format_func=lambda month: f"{month} 月",
+        key=f"calendar_month_{selected_year}",
+    )
+
+    year_arrivals = sum(
+        1 for _, arrived, _ in timeline if arrived and arrived.year == selected_year
+    )
+    year_pickups = sum(
+        1 for _, _, picked in timeline if picked and picked.year == selected_year
+    )
+    metric_in, metric_out, metric_pending = st.columns(3)
+    metric_in.metric(f"{selected_year} 年入库", year_arrivals)
+    metric_out.metric(f"{selected_year} 年取件", year_pickups)
+    metric_pending.metric("当前待取件", len(pending))
+
+    monthly_arrivals = [
+        sum(
+            1
+            for _, arrived, _ in timeline
+            if arrived and arrived.year == selected_year and arrived.month == month
+        )
+        for month in range(1, 13)
+    ]
+    monthly_pickups = [
+        sum(
+            1
+            for _, _, picked in timeline
+            if picked and picked.year == selected_year and picked.month == month
+        )
+        for month in range(1, 13)
+    ]
+    st.markdown("**每月入库与取件数量**")
+    st.bar_chart(
+        {
+            "月份": [f"{month} 月" for month in range(1, 13)],
+            "入库": monthly_arrivals,
+            "取件": monthly_pickups,
+        },
+        x="月份",
+        y=["入库", "取件"],
+        height=240,
+    )
+
+    stale_by_day: dict = {}
+    for pkg in pending:
+        _, stale = aging_info(pkg)
+        arrived = arrival_at(pkg)
+        if stale and arrived is not None:
+            stale_by_day[arrived.date()] = stale_by_day.get(arrived.date(), 0) + 1
+
+    st.markdown(f"**{selected_year} 年 {selected_month} 月**")
+    grid = ['<div class="cal-grid">']
+    for weekday in ("一", "二", "三", "四", "五", "六", "日"):
+        grid.append(f'<div class="cal-head">{weekday}</div>')
+    for week in pycalendar.monthcalendar(selected_year, selected_month):
+        for day in week:
+            if day == 0:
+                grid.append('<div class="cal-cell empty"></div>')
+                continue
+            current_date = date(selected_year, selected_month, day)
+            in_count = arrival_map.get(current_date, 0)
+            out_count = pickup_map.get(current_date, 0)
+            stale_day = stale_by_day.get(current_date, 0)
+            cell_class = "cal-cell stale" if stale_day else "cal-cell"
+            cell = [f'<div class="cal-day">{day}</div>']
+            if in_count or out_count:
+                cell.append(f'<div class="cal-line">入 {in_count} · 取 {out_count}</div>')
+            if stale_day:
+                cell.append(f'<div class="cal-stale">滞留 {stale_day}</div>')
+            grid.append(f'<div class="{cell_class}">{"".join(cell)}</div>')
+    grid.append("</div>")
+    st.markdown("".join(grid), unsafe_allow_html=True)
+
+    st.markdown("**每日明细**")
+    month_first = date(selected_year, selected_month, 1)
+    month_last = date(
+        selected_year,
+        selected_month,
+        pycalendar.monthrange(selected_year, selected_month)[1],
+    )
+    activity_days = sorted(
+        {value for value in record_dates if month_first <= value <= month_last},
+        reverse=True,
+    )
+    if not activity_days:
+        st.info("这个月还没有入库或取件记录。")
+    else:
+        default_day = (
+            date.today() if date.today() in activity_days else activity_days[0]
+        )
+        selected_day = st.selectbox(
+            "选择日期",
+            activity_days,
+            index=activity_days.index(default_day),
+            format_func=lambda value: value.strftime("%Y-%m-%d"),
+        )
+        rows = []
+        for pkg, arrived, picked in timeline:
+            if (arrived and arrived.date() == selected_day) or (
+                picked and picked.date() == selected_day
+            ):
+                elapsed, _ = aging_info(pkg)
+                rows.append(
+                    {
+                        "取件码": pkg.pickup_code,
+                        "驿站": pkg.station,
+                        "状态": STATUS_LABELS.get(pkg.status, pkg.status),
+                        "入库时间": format_local(arrived),
+                        "取件时间": format_local(picked),
+                        "滞留时长": (
+                            format_duration(elapsed) if elapsed is not None else "-"
+                        ),
+                    }
+                )
+        st.dataframe(rows, width="stretch", hide_index=True)
+
 with tab_manage:
     # ── 资料管理视图：录入、批量导入和历史资料 ──
     st.subheader("🗂 资料管理")
-    st.caption("录入和批量导入各有入口；历史资料只读。两个视图共用同一份资料库。")
+    st.caption("单份录入、批量导入和历史资料都在这一个视图；历史资料只读。")
 
     warnings = []
     for pkg in pending:
@@ -857,9 +1178,7 @@ with tab_manage:
     if warnings:
         st.warning("以下记录缺少必需字段：\n\n" + "\n".join(f"- {item}" for item in warnings))
 
-    tab_single, tab_excel, tab_history = st.tabs(
-        ["单份录入", "Excel 批量导入", "历史资料"]
-    )
+    tab_single, tab_history = st.tabs(["单份录入", "历史资料"])
 
     with tab_single:
         input_mode = st.radio(
@@ -962,32 +1281,22 @@ with tab_manage:
                 text_changed = st.session_state.get("sms_source_ref") != sms_text
                 blocked = bool(st.session_state.get("sms_extract_failed"))
                 if text_changed:
-                    st.warning("短信内容已修改，下面这份结果对应的是修改前的原文；请重新点击「解析预览」。")
+                    warning = "短信内容已修改，下面这份结果对应的是修改前的原文；请重新点击「解析预览」。"
                 elif blocked:
-                    st.warning("上一次解析没有成功，当前显示的是更早的结果。请重新解析成功后再确认。")
-
-                with st.expander("AI 原始解析结果（留底，只读）"):
-                    st.caption("对应原文：" + (st.session_state.get("sms_source_ref") or "（未记录）"))
-                    render_parsed(sms_parsed)
-
-                st.markdown("**请核对并修改以下字段，再点「确认并保存入库」：**")
-                edited = render_edit_fields(sms_parsed, "sms", disabled=text_changed or blocked)
-
-                col_save, col_cancel = st.columns(2)
-                if col_save.button("确认并保存入库", type="primary", disabled=text_changed or blocked):
-                    confirm_and_save(
-                        edited,
-                        source=SOURCE_AI_SMS,
-                        raw_text=st.session_state.get("sms_source_ref"),
-                        prefix="sms",
-                    )
-                if col_cancel.button("取消本次结果"):
-                    # 清除原文绑定、AI 结果和编辑值；顶部输入框保留，方便直接重试
-                    st.session_state.pop("sms_parsed", None)
-                    st.session_state.pop("sms_source_ref", None)
-                    st.session_state.pop("sms_extract_failed", None)
-                    clear_edit_fields("sms")
-                    st.rerun()
+                    warning = "上一次解析没有成功，当前显示的是更早的结果。请重新解析成功后再确认。"
+                else:
+                    warning = ""
+                render_extraction_review(
+                    sms_parsed,
+                    prefix="sms",
+                    source=SOURCE_AI_SMS,
+                    raw_text=st.session_state.get("sms_source_ref"),
+                    blocked=text_changed or blocked,
+                    warning=warning,
+                    source_caption="对应原文："
+                    + (st.session_state.get("sms_source_ref") or "（未记录）"),
+                    result_title="AI 原始解析结果（留底，只读）",
+                )
 
         # 方式三：手动填写
         else:
@@ -1038,10 +1347,13 @@ with tab_manage:
                         flash("success", f"✅ 已保存：{pkg.station} · {pkg.pickup_code}")
                         st.rerun()
                     except Exception as e:
-                        st.error(f"保存失败：{e}")
+                        st.error(f"保存失败：{e}。填写内容已保留，可直接重试。")
+
+        # 批量导入入口收在单份录入页底部，默认收起
+        excel_expander = st.expander("📥 批量导入（高级）：从 Excel 导入多条资料")
 
     # ── Excel 检查与预览 → 人工确认 → 单事务批量入库 ──
-    with tab_excel:
+    with excel_expander:
         st.markdown("上传已整理好的七列表格；上传和预览不会保存数据，也不会调用 AI。")
         st.caption(
             "表头顺序：tracking_number, station, recipient, pickup_code, "
@@ -1101,11 +1413,12 @@ with tab_manage:
                             st.text(row.get("source") or "（空）")
 
                 try:
-                    validate_rows(excel_rows)
+                    validate_rows(excel_rows, sheet_name=sheet_name)
                 except ImportValidationError as e:
                     st.session_state.pop("excel_import_result", None)
                     st.error(
-                        "本批资料不合格，整批不会入库：\n\n"
+                        "Excel 检查未通过，本批未写入任何资料。"
+                        "请按下列提示修改表格，保存后重新上传：\n\n"
                         + "\n".join(f"- {error}" for error in e.errors)
                     )
                 else:
@@ -1126,19 +1439,20 @@ with tab_manage:
                         st.session_state.pop("excel_import_result", None)
                         try:
                             # 点击时重新读取和校验当前文件，不能直接使用旧预览结果。
-                            _, confirmed_rows = parse_excel_with_sheet(
+                            confirm_sheet, confirmed_rows = parse_excel_with_sheet(
                                 uploaded_excel.getvalue()
                             )
-                            validate_rows(confirmed_rows)
+                            validate_rows(confirmed_rows, sheet_name=confirm_sheet)
                             with get_db() as db:
                                 result = import_packages(db, confirmed_rows)
                         except ImportValidationError as e:
                             st.error(
-                                "文件重新检查未通过，未写入数据库：\n\n"
+                                "文件重新检查未通过，未写入数据库。"
+                                "请修改后重新上传：\n\n"
                                 + "\n".join(f"- {error}" for error in e.errors)
                             )
                         except Exception as e:
-                            st.error(f"批量导入失败，本批已回滚：{e}")
+                            st.error(f"批量导入失败，本批已回滚：{e}。请检查文件后重新上传。")
                         else:
                             st.session_state["excel_import_result"] = result
                             st.rerun()
@@ -1171,16 +1485,8 @@ with tab_manage:
                         "收件人": p.recipient,
                         "状态": STATUS_LABELS.get(p.status, p.status),
                         "来源": SOURCE_LABELS.get(p.source, p.source),
-                        "保存时间": (
-                            p.created_at.strftime("%Y-%m-%d %H:%M")
-                            if p.created_at
-                            else "-"
-                        ),
-                        "完成时间": (
-                            p.completed_at.strftime("%Y-%m-%d %H:%M")
-                            if p.completed_at
-                            else "-"
-                        ),
+                        "入库时间": format_local(arrival_at(p)),
+                        "取件时间": format_local(pickup_at(p)),
                     }
                     for p in history_records
                 ],
@@ -1194,17 +1500,7 @@ with tab_manage:
                     f"#{p.id} · {p.station} · {p.pickup_code}"
                     f" · {STATUS_LABELS.get(p.status, p.status)}"
                 ):
-                    st.table(
-                        [{"字段": FIELDS[key], "内容": getattr(p, key)} for key in FIELDS]
-                    )
-                    st.markdown("**查看原文：**")
-                    st.text(p.raw_text or "未记录（手动录入或图片识别没有原文）")
-                    st.caption(
-                        f"来源：{SOURCE_LABELS.get(p.source, p.source)}"
-                        f" ｜ 保存时间："
-                        f"{p.created_at.strftime('%Y-%m-%d %H:%M') if p.created_at else '-'}"
-                        f" ｜ 状态：{STATUS_LABELS.get(p.status, p.status)}"
-                    )
+                    render_record_detail(p)
 
 st.caption(
     "数据源：SQLite"

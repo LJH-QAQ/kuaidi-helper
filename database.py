@@ -64,12 +64,3 @@ class QAHistory(Base):
 def init_db():
     """建表（首次运行或模型变更时调用）"""
     Base.metadata.create_all(bind=engine)
-
-
-def get_db():
-    """FastAPI Depends 依赖注入：每次请求 yield 一个 session，用完自动关闭"""
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()

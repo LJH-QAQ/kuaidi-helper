@@ -107,7 +107,7 @@ class ExcelImporterTests(unittest.TestCase):
         self.assertEqual(len(rows), 3)
         with self.assertRaises(ImportValidationError) as caught:
             validate_rows(rows)
-        self.assertIn("第 2 条资料：整行为空", str(caught.exception))
+        self.assertIn("第 3 行 · 整行为空", str(caught.exception))
 
     def test_only_header_has_clear_result(self):
         rows = parse_excel(excel_bytes())
@@ -126,9 +126,21 @@ class ExcelImporterTests(unittest.TestCase):
             validate_rows(rows)
 
         message = str(caught.exception)
-        self.assertIn("第 2 条资料：deadline 应为字符串", message)
-        self.assertIn("第 8 条资料：原始短信不能为空", message)
+        self.assertIn("第 3 行 · 取件时限应为文本", message)
+        self.assertIn("第 9 行 · 原始短信不能为空", message)
         self.assertEqual(rows, original)
+
+    def test_validation_errors_pinpoint_sheet_row_and_field(self):
+        # T11 选做：第 8 条资料缺原文 → 工作表第 9 行（第一行是表头）
+        rows = [sample(index) for index in range(1, 8)]
+        rows.append(sample(8, raw_text=None))
+
+        with self.assertRaises(ImportValidationError) as caught:
+            validate_rows(rows, sheet_name="快递资料")
+
+        message = str(caught.exception)
+        self.assertIn("工作表「快递资料」第 9 行 · 原始短信不能为空", message)
+        self.assertNotIn("第 10 行", message)
 
 
 class BatchImportTests(unittest.TestCase):

@@ -3,10 +3,15 @@ from io import BytesIO
 
 from openpyxl import load_workbook
 
-from core.models import REQUIRED_FIELDS, ResultFormatError, validate_result
+from core.models import REQUIRED_FIELDS
 
 IMPORT_FIELDS = tuple(REQUIRED_FIELDS) + ("raw_text", "source")
 FIELD_LABELS = {
+    "tracking_number": "快递编号",
+    "station": "快递驿站",
+    "recipient": "收件人",
+    "pickup_code": "取件码",
+    "deadline": "取件时限",
     "raw_text": "原始短信",
     "source": "来源",
 }
@@ -98,38 +103,41 @@ def parse_excel(content: bytes) -> list[dict]:
     return rows
 
 
-def validate_rows(rows: list[dict]) -> list[dict]:
-    """校验整批资料；全部合格时原样返回，否则集中报告错误。"""
+def _row_prefix(sheet_name: str | None, excel_row: int) -> str:
+    """定位到用户能直接修改的位置：工作表名 + 含表头的 Excel 行号。"""
+    if sheet_name:
+        return f"工作表「{sheet_name}」第 {excel_row} 行"
+    return f"第 {excel_row} 行"
+
+
+def validate_rows(rows: list[dict], sheet_name: str | None = None) -> list[dict]:
+    """校验整批资料；全部合格时原样返回，否则集中报告错误。
+
+    错误按「工作表 + Excel 行号 + 中文字段名」定位：Excel 第一行是表头，
+    所以第 N 条资料在工作表第 N+1 行，行号从实际数据计算，不写死。
+    """
     if not rows:
         raise ImportValidationError("Excel 中没有可导入的资料，请至少填写一行。")
 
     errors = []
     for index, row in enumerate(rows, start=1):
+        prefix = _row_prefix(sheet_name, index + 1)
         if not isinstance(row, dict):
-            errors.append(f"第 {index} 条资料：资料格式不正确")
+            errors.append(f"{prefix} · 资料格式不正确")
             continue
         if all(row.get(name) is None for name in IMPORT_FIELDS):
-            errors.append(f"第 {index} 条资料：整行为空，请删除空行或补齐资料")
+            errors.append(f"{prefix} · 整行为空，请删除空行或补齐资料")
             continue
 
-        business = {name: row[name] for name in REQUIRED_FIELDS if name in row}
-        try:
-            validate_result(business)
-        except ResultFormatError as exc:
-            errors.append(f"第 {index} 条资料：{exc}")
-
-        for name in ("raw_text", "source"):
+        for name in IMPORT_FIELDS:
             label = FIELD_LABELS[name]
             value = row.get(name)
-            if value is None:
-                errors.append(f"第 {index} 条资料：{label}不能为空")
+            if value is None or (isinstance(value, str) and not value.strip()):
+                errors.append(f"{prefix} · {label}不能为空")
             elif not isinstance(value, str):
                 errors.append(
-                    f"第 {index} 条资料：{label}应为字符串，"
-                    f"实际是 {type(value).__name__}"
+                    f"{prefix} · {label}应为文本，实际是 {type(value).__name__}"
                 )
-            elif not value.strip():
-                errors.append(f"第 {index} 条资料：{label}不能为空")
 
     if errors:
         raise ImportValidationError(errors)

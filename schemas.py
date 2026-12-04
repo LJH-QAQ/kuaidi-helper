@@ -1,6 +1,6 @@
-"""Pydantic 接口契约：请求 DTO + 响应 DTO，与 Web 框架解耦"""
+"""Pydantic 数据结构：解析结果与响应 DTO，与 Web 框架解耦"""
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Optional
 
 from pydantic import BaseModel, Field
 
@@ -14,38 +14,6 @@ class ParsedPackage(BaseModel):
     recipient: str = Field(default="未提及", description="收件人")
     pickup_code: str = Field(default="未提及", description="取件码")
     deadline: str = Field(default="未提及", description="取件时限")
-
-
-# ── 请求 ──
-
-
-class SMSParseRequest(BaseModel):
-    """入口二 AI 模式：用户粘贴一条短信让 LLM 解析"""
-    text: str = Field(..., min_length=1, description="快递取件短信原文")
-
-
-class ManualCreateRequest(BaseModel):
-    """入口二手动模式：用户手动填写取件信息"""
-    tracking_number: Optional[str] = Field(default=None, description="快递编号（可选）")
-    station: str = Field(..., min_length=1, description="快递驿站名称")
-    pickup_code: str = Field(..., min_length=1, description="取件码")
-    recipient: Optional[str] = Field(default=None, description="收件人（可选）")
-    deadline: Optional[str] = Field(default=None, description="取件时限（可选）")
-    arrival_time: Optional[datetime] = Field(default=None, description="到件时间，不填则自动用当前时间")
-
-
-class CompleteRequest(BaseModel):
-    """标记已取件"""
-    id: int
-
-
-class UpdatePackageRequest(BaseModel):
-    """编辑已有包裹信息"""
-    tracking_number: Optional[str] = None
-    station: Optional[str] = None
-    pickup_code: Optional[str] = None
-    recipient: Optional[str] = None
-    deadline: Optional[str] = None
 
 
 # ── 响应 ──
@@ -68,21 +36,6 @@ class PackageResponse(BaseModel):
 
     class Config:
         from_attributes = True  # 允许从 ORM 对象转换
-
-
-class PackageListResponse(BaseModel):
-    """包裹列表（带驿站分组）"""
-    total: int
-    pending_count: int
-    completed_count: int
-    groups: dict[str, list[PackageResponse]]
-
-
-class APIResponse(BaseModel):
-    """统一响应包装"""
-    success: bool = True
-    data: Optional[dict | list | str] = None
-    message: Optional[str] = None
 
 
 # ── 常量 ──
