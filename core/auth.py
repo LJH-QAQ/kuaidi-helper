@@ -194,6 +194,20 @@ def change_password(
     return None
 
 
+def reset_password(db: Session, user_id: int, new_password: str) -> str | None:
+    """管理员重置他人密码：不需要旧密码，顺带解除登录锁定。"""
+    user = db.get(User, user_id)
+    if user is None:
+        return "用户不存在"
+    problem = password_problem(new_password)
+    if problem:
+        return problem
+    user.password_hash = hash_password(new_password)
+    db.commit()
+    clear_login_failures(db, user.username)
+    return None
+
+
 def issue_token(user_id: int, secret: str, ttl_seconds: int = TOKEN_TTL_SECONDS) -> str:
     """签发一个带过期时间的 HMAC 令牌，放进 Cookie。"""
     expires = int(time.time()) + ttl_seconds

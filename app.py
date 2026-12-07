@@ -50,6 +50,9 @@ try:
         ModelCallError,
         save_qa_history,
         list_qa_history,
+        export_all_packages,
+        list_users_with_stats,
+        admin_overview,
     )
     from schemas import (
         ParsedPackage,
@@ -778,9 +781,13 @@ st.markdown(
 )
 
 
-tab_pickup, tab_calendar, tab_manage = st.tabs(
-    ["📦 取件视图", "📅 日历与统计", "🗂 资料管理视图"]
-)
+tab_labels = ["📦 取件视图", "📅 日历与统计", "🗂 资料管理视图"]
+is_admin = current_user.role == "admin"
+if is_admin:
+    tab_labels.append("🛠 管理员")
+page_tabs = st.tabs(tab_labels)
+tab_pickup, tab_calendar, tab_manage = page_tabs[:3]
+tab_admin = page_tabs[3] if is_admin else None
 
 with tab_pickup:
     # ── 取件视图：先看到待取件包裹，再搜索和核对原文 ──
@@ -1777,6 +1784,77 @@ with tab_manage:
                     f" · {STATUS_LABELS.get(p.status, p.status)}"
                 ):
                     render_record_detail(p)
+
+if is_admin:
+    with tab_admin:
+        st.subheader("🛠 管理员")
+        st.caption("只有管理员账号能看到这个页签。")
+
+        with get_db() as db:
+            overview = admin_overview(db)
+            user_rows = list_users_with_stats(db)
+
+        col_users, col_packages, col_qa = st.columns(3)
+        col_users.metric("用户数", overview["users"])
+        col_packages.metric("包裹总数", overview["packages"])
+        col_qa.metric("问答记录", overview["qa"])
+
+        st.markdown("**用户列表**")
+        st.dataframe(
+            [
+                {
+                    "ID": user.id,
+                    "用户名": user.username,
+                    "角色": "管理员" if user.role == "admin" else "普通用户",
+                    "包裹数": package_count,
+                    "注册时间": format_local(user.created_at),
+                    "最近登录": format_local(user.last_login_at),
+                }
+                for user, package_count in user_rows
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+
+        st.markdown("**重置用户密码**")
+        user_options = {
+            f"#{user.id} · {user.username}": user.id for user, _ in user_rows
+        }
+        with st.form("admin_reset_password"):
+            target = st.selectbox("选择用户", list(user_options))
+            new_pwd = st.text_input("新密码（至少 6 位）", type="password")
+            confirm_pwd = st.text_input("确认新密码", type="password")
+            reset_submit = st.form_submit_button("重置密码")
+        if reset_submit:
+            if not new_pwd:
+                st.error("请填写新密码")
+            elif new_pwd != confirm_pwd:
+                st.error("两次输入的新密码不一致")
+            else:
+                with get_db() as db:
+                    problem = auth.reset_password(db, user_options[target], new_pwd)
+                if problem:
+                    st.error(problem)
+                else:
+                    st.success(f"已重置 {target} 的密码，并解除其登录锁定。")
+
+        st.markdown("**全量备份**")
+        st.caption("导出所有用户的所有包裹，带“用户”列，仅管理员可用。")
+        if st.button("生成全量备份", key="admin_backup_prepare"):
+            with get_db() as db:
+                st.session_state["admin_backup"] = (
+                    export_all_packages(db),
+                    f"全部用户资料_{quota.today_key()}.xlsx",
+                )
+        backup = st.session_state.get("admin_backup")
+        if backup:
+            st.download_button(
+                "下载备份 Excel",
+                data=backup[0],
+                file_name=backup[1],
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="admin_backup_download",
+            )
 
 st.caption(
     "数据存储：" + ("云端 Postgres" if IS_POSTGRES else "本地 SQLite")

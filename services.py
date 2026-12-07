@@ -12,13 +12,13 @@ from pathlib import Path
 from dotenv import load_dotenv
 from openai import OpenAI
 from openpyxl import Workbook
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from core.excel_importer import IMPORT_FIELDS, validate_rows
 from core.models import validate_result
 from core.prompts import SMS_PARSE_PROMPT, VISION_PARSE_PROMPT
-from database import Package, QAHistory
+from database import Package, QAHistory, User
 from schemas import (
     ParsedPackage,
     PackageResponse,
@@ -370,35 +370,73 @@ _SOURCE_TEXT = {
 }
 
 
-def build_packages_excel(packages: list[Package]) -> bytes:
-    """把包裹记录导出成 xlsx 字节流，供页面下载按钮直接使用。"""
+def build_packages_excel(
+    packages: list[Package],
+    username_map: dict[int, str] | None = None,
+) -> bytes:
+    """把包裹记录导出成 xlsx 字节流；传入用户映射时额外加“用户”列。"""
+    headers = list(EXPORT_HEADERS)
+    if username_map is not None:
+        headers.insert(0, "用户")
+
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "历史资料"
-    sheet.append(list(EXPORT_HEADERS))
+    sheet.append(headers)
     for pkg in packages:
-        sheet.append(
-            [
-                pkg.id,
-                pkg.tracking_number,
-                pkg.station,
-                pkg.recipient,
-                pkg.pickup_code,
-                pkg.deadline,
-                _STATUS_TEXT.get(pkg.status, pkg.status),
-                _SOURCE_TEXT.get(pkg.source, pkg.source),
-                format_local(arrival_at(pkg)),
-                format_local(pickup_at(pkg)),
-                pkg.raw_text or "",
-            ]
-        )
+        row = [
+            pkg.id,
+            pkg.tracking_number,
+            pkg.station,
+            pkg.recipient,
+            pkg.pickup_code,
+            pkg.deadline,
+            _STATUS_TEXT.get(pkg.status, pkg.status),
+            _SOURCE_TEXT.get(pkg.source, pkg.source),
+            format_local(arrival_at(pkg)),
+            format_local(pickup_at(pkg)),
+            pkg.raw_text or "",
+        ]
+        if username_map is not None:
+            row.insert(0, username_map.get(pkg.user_id, str(pkg.user_id)))
+        sheet.append(row)
+
     sheet.freeze_panes = "A2"
     widths = (8, 20, 22, 10, 12, 16, 10, 10, 18, 18, 40)
+    if username_map is not None:
+        widths = (12,) + widths
     for index, width in enumerate(widths, start=1):
         sheet.column_dimensions[sheet.cell(row=1, column=index).column_letter].width = width
     buffer = BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()
+
+
+def list_users_with_stats(db: Session) -> list[tuple[User, int]]:
+    """管理员用：所有用户及各自的包裹数（一次分组查询，不做 N+1）。"""
+    users = db.query(User).order_by(User.id).all()
+    counts = dict(
+        db.query(Package.user_id, func.count(Package.id))
+        .group_by(Package.user_id)
+        .all()
+    )
+    return [(user, counts.get(user.id, 0)) for user in users]
+
+
+def admin_overview(db: Session) -> dict[str, int]:
+    """管理员首页的三个总数。"""
+    return {
+        "users": db.query(User).count(),
+        "packages": db.query(Package).count(),
+        "qa": db.query(QAHistory).count(),
+    }
+
+
+def export_all_packages(db: Session) -> bytes:
+    """管理员全量备份：所有用户的所有包裹，带用户名列。"""
+    users = {user.id: user.username for user in db.query(User).all()}
+    packages = db.query(Package).order_by(Package.user_id, Package.id).all()
+    return build_packages_excel(packages, username_map=users)
 
 
 def search_packages(
