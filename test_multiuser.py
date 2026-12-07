@@ -62,7 +62,9 @@ class DbTestCase(unittest.TestCase):
         self.engine.dispose()
         self.temp_dir.cleanup()
 
-    def make_user(self, username="alice", password="pass1234", invite=""):
+    def make_user(
+        self, username="alice", password="pass1234", invite="", student_id=None
+    ):
         with self.Session() as db:
             user, problem = auth.register_user(
                 db,
@@ -70,7 +72,7 @@ class DbTestCase(unittest.TestCase):
                 password,
                 invite,
                 display_name=f"{username}同学",
-                student_id=f"S-{username}",
+                student_id=student_id or f"S-{username}",
             )
             self.assertIsNone(problem)
             self.assertIsNotNone(user)
@@ -355,28 +357,35 @@ class AdminTests(DbTestCase):
             }
             self.assertEqual(stats, {"boss": 1, "bob": 1})
 
-    def test_new_account_requires_admin_approval(self):
+    def test_same_student_second_account_needs_approval(self):
         admin = self.make_user("boss", "admin123")
         bob = self.make_user("bob", "bob12345", invite="class-code")
         self.assertEqual(admin.status, "active")
-        self.assertEqual(bob.status, "pending")
+        # 不同学号的第一个账号：直接可用
+        self.assertEqual(bob.status, "active")
         self.assertEqual(bob.display_name, "bob同学")
         self.assertEqual(bob.student_id, "S-bob")
+
+        # 同一学号再注册第二个账号：进入待审核
+        dup = self.make_user(
+            "bob2", "bob12345", invite="class-code", student_id="S-bob"
+        )
+        self.assertEqual(dup.status, "pending")
 
         with self.Session() as db:
             self.assertEqual(auth.pending_count(db), 1)
             # 密码正确但未审核：认证返回用户，由页面按状态拦截登录
-            pending = auth.authenticate(db, "bob", "bob12345")
+            pending = auth.authenticate(db, "bob2", "bob12345")
             self.assertIsNotNone(pending)
             self.assertEqual(pending.status, "pending")
 
-            self.assertIsNone(auth.set_user_status(db, bob.id, "active"))
+            self.assertIsNone(auth.set_user_status(db, dup.id, "active"))
             self.assertEqual(auth.pending_count(db), 0)
-            self.assertEqual(db.get(User, bob.id).status, "active")
+            self.assertEqual(db.get(User, dup.id).status, "active")
 
-            self.assertIsNone(auth.set_user_status(db, bob.id, "disabled"))
-            self.assertEqual(db.get(User, bob.id).status, "disabled")
-            self.assertIsNotNone(auth.set_user_status(db, bob.id, "unknown"))
+            self.assertIsNone(auth.set_user_status(db, dup.id, "disabled"))
+            self.assertEqual(db.get(User, dup.id).status, "disabled")
+            self.assertIsNotNone(auth.set_user_status(db, dup.id, "unknown"))
 
     def test_registration_requires_name_and_student_id(self):
         self.make_user("boss", "admin123")

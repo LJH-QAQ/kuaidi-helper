@@ -342,8 +342,9 @@ def render_auth_page() -> None:
 
     with tab_register:
         st.caption(
-            "第一次使用不需要邀请码：第一个注册的账号自动成为管理员；"
-            "之后注册请填写邀请码，并等待管理员审核通过后才能登录。"
+            "第一次使用不需要邀请码：第一个注册的账号自动成为管理员。"
+            "同一学号的第一个账号注册后可直接使用；"
+            "同一学号再注册第二个账号，才需要管理员审核。"
         )
         if not auth.allowed_invite_codes():
             st.warning("当前未配置邀请码：只有第一个注册的账号可以直接创建（管理员）。")
@@ -378,7 +379,7 @@ def render_auth_page() -> None:
                     st.error(problem)
                 elif user.status == "pending":
                     st.success(
-                        "注册成功！账号需要管理员审核通过后才能登录，请等待通知。"
+                        "注册成功！该学号已有账号，新账号需要管理员审核通过后才能登录。"
                     )
                 else:
                     sign_in(user)

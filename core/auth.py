@@ -81,7 +81,8 @@ def register_user(
     display_name: str = "",
     student_id: str = "",
 ) -> tuple[User | None, str | None]:
-    """注册账号：首个账号免邀请码并成为 admin，之后必须凭邀请码且等待审核。"""
+    """注册账号：首个账号免邀请码并成为 admin；同一学号的第一个账号直接可用，
+    再注册的第二个账号需要管理员审核。"""
     username = username.strip()
     display_name = display_name.strip()
     student_id = student_id.strip()
@@ -105,13 +106,19 @@ def register_user(
         if invite_code.strip() not in codes:
             return None, "邀请码不正确"
 
+    # 同一学号的第一个账号直接可用；再注册第二个账号才交给管理员审核
+    same_student_exists = (
+        db.query(User).filter(User.student_id == student_id).count() > 0
+    )
+    status = "active" if (is_first or not same_student_exists) else "pending"
+
     user = User(
         username=username,
         password_hash=hash_password(password),
         display_name=display_name,
         student_id=student_id,
         role="admin" if is_first else "user",
-        status="active" if is_first else "pending",
+        status=status,
     )
     db.add(user)
     try:
