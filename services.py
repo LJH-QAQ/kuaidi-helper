@@ -72,10 +72,21 @@ class VersionConflictError(Exception):
     """编辑所基于的版本已被其他人修改，需要刷新后重试。"""
 
 
-def request_model(messages: list[dict], model_name: str = text_model) -> str:
+def request_model(
+    messages: list[dict],
+    model_name: str = text_model,
+    timeout: float | None = None,
+) -> str:
     """发送一次对话请求，返回 AI 的原始文本；失败统一抛 ModelCallError。"""
     try:
-        response = client.chat.completions.create(model=model_name, messages=messages)
+        if timeout is None:
+            response = client.chat.completions.create(
+                model=model_name, messages=messages
+            )
+        else:
+            response = client.chat.completions.create(
+                model=model_name, messages=messages, timeout=timeout
+            )
     except Exception as e:
         raise ModelCallError("调用 AI 失败，请检查网络或配置后重试") from e
 
@@ -131,7 +142,7 @@ def recognize_image(image_bytes: bytes, mime_type: str = "image/jpeg") -> Parsed
             ],
         }
     ]
-    raw_text = request_model(messages, model_name=vision_model)
+    raw_text = request_model(messages, model_name=vision_model, timeout=60.0)
     info = validate_result(parse_result(raw_text))
     return ParsedPackage(**info)
 

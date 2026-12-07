@@ -83,3 +83,17 @@ def consume(db: Session, user_id: int, amount: int = 1) -> int:
     if not updated:
         raise QuotaExceeded("今日 AI 次数已用完")
     return remaining(db, user_id)
+
+
+def refund(db: Session, user_id: int, amount: int = 1) -> None:
+    """AI 调用失败时退还次数；不会把计数减成负数。"""
+    (
+        db.query(AIUsage)
+        .filter(
+            AIUsage.user_id == user_id,
+            AIUsage.day == today_key(),
+            AIUsage.count >= amount,
+        )
+        .update({AIUsage.count: AIUsage.count - amount}, synchronize_session=False)
+    )
+    db.commit()

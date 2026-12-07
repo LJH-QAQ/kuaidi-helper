@@ -178,6 +178,22 @@ class QuotaTests(DbTestCase):
                 with self.assertRaises(quota.QuotaExceeded):
                     quota.consume(db, alice.id)
 
+    def test_refund_returns_failed_call(self):
+        alice = self.make_user("alice")
+        with self.Session() as db:
+            self.assertEqual(quota.consume(db, alice.id), 2)
+            quota.refund(db, alice.id)
+            self.assertEqual(quota.remaining(db, alice.id), 3)
+
+            # 计数为 0 时再退款不会变成负数
+            quota.refund(db, alice.id)
+            self.assertEqual(quota.remaining(db, alice.id), 3)
+
+            quota.consume(db, alice.id)
+            quota.consume(db, alice.id)
+            quota.consume(db, alice.id)
+            self.assertEqual(quota.remaining(db, alice.id), 0)
+
 
 class PagingExportTests(DbTestCase):
     def test_pagination_covers_all_records_without_duplicates(self):

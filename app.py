@@ -404,6 +404,9 @@ def ai_error_message(error: Exception, fallback: str) -> str:
     if isinstance(error, ResultFormatError):
         return "返回格式不合格：AI 没有按约定返回 5 个字段，请重试或改用手动录入。"
     if isinstance(error, ModelCallError):
+        cause = getattr(error, "__cause__", None)
+        if cause is not None and "Timeout" in type(cause).__name__:
+            return "AI 响应超时：图片或内容可能较大，请压缩图片或缩短文字后重试。"
         return "调用 AI 失败，请检查网络或配置后重试。"
     return fallback
 
@@ -1413,13 +1416,12 @@ with tab_manage:
 
         # 方式一：图片识别（识别预览 → 人工核对修改 → 确认入库；点按钮才调用 AI）
         if input_mode == "📸 图片识别":
-            with st.form("image_form"):
-                uploaded = st.file_uploader(
-                    "上传取件截图",
-                    type=["png", "jpg", "jpeg", "gif", "webp"],
-                    key="image_uploader",
-                )
-                image_submit = st.form_submit_button("识别预览", type="primary")
+            uploaded = st.file_uploader(
+                "上传取件截图",
+                type=["png", "jpg", "jpeg", "gif", "webp"],
+                key="image_uploader",
+            )
+            image_submit = st.button("识别预览", type="primary", key="image_submit")
 
             if uploaded is not None:
                 st.image(uploaded, caption=uploaded.name, width=320)
@@ -1457,10 +1459,14 @@ with tab_manage:
                             st.session_state["image_source_ref"] = image_ref
                             st.session_state["image_extract_failed"] = False
                             clear_edit_fields("image")
-                            st.rerun()
                         except Exception as e:
                             # 失败留旧结果仅供查看，禁止确认，直到重新识别成功（T04 第 6 条）
                             st.session_state["image_extract_failed"] = True
+                            try:
+                                with get_db() as _db:
+                                    quota.refund(_db, uid())
+                            except Exception:
+                                pass
                             st.error(ai_error_message(e, "识别失败，请稍后重试。"))
 
             img_parsed = st.session_state.get("image_parsed")
@@ -1516,6 +1522,11 @@ with tab_manage:
                     except Exception as e:
                         # 请求失败保留旧草稿仅供查看，禁止确认，直到重新解析成功（T04 第 6 条）
                         st.session_state["sms_extract_failed"] = True
+                        try:
+                            with get_db() as _db:
+                                quota.refund(_db, uid())
+                        except Exception:
+                            pass
                         st.error(ai_error_message(e, "解析失败，请稍后重试。"))
 
             sms_parsed = st.session_state.get("sms_parsed")
