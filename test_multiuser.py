@@ -384,23 +384,25 @@ class AdminTests(DbTestCase):
             self.assertEqual(db.get(User, dup.id).status, "active")
             self.assertIsNotNone(auth.set_user_status(db, dup.id, "unknown"))
 
-    def test_registration_does_not_require_real_name(self):
+    def test_registration_only_needs_username_and_password(self):
         self.make_user("boss", "admin123")
         with self.Session() as db:
-            # 不填姓名也能注册，学号仍必填
+            # 姓名、学号都不填也能注册
             user, problem = auth.register_user(
-                db, "carol", "carol1234", "class-code", "", "S-carol"
+                db, "carol", "carol1234", "class-code", "", ""
             )
             self.assertIsNone(problem)
             self.assertIsNotNone(user)
             self.assertEqual(user.display_name, "")
+            self.assertEqual(user.student_id, "")
             self.assertEqual(user.status, "active")
 
+            # 邀请码仍然有效
             user, problem = auth.register_user(
-                db, "dave", "dave1234", "class-code", "", ""
+                db, "dave", "dave1234", "wrong-code", "", ""
             )
             self.assertIsNone(user)
-            self.assertEqual(problem, "请填写学号")
+            self.assertEqual(problem, "邀请码不正确")
 
 
 if __name__ == "__main__":

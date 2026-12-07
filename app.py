@@ -403,7 +403,6 @@ def render_auth_page() -> None:
                 placeholder="管理员提供的邀请码",
                 help="请填写管理员提供的邀请码",
             )
-            student_id = st.text_input("学号", help="用于管理员核对")
             new_username = st.text_input("用户名")
             new_password = st.text_input("密码", type="password")
             repeat_password = st.text_input("确认密码", type="password")
@@ -421,7 +420,7 @@ def render_auth_page() -> None:
                         new_password,
                         invite,
                         "",
-                        student_id,
+                        "",
                     )
                 if problem:
                     st.error(problem)
@@ -1943,8 +1942,7 @@ if is_admin:
             for user, _ in pending_users:
                 info_col, ok_col, no_col = st.columns([4, 1, 1])
                 info_col.markdown(
-                    f"**{user.display_name or '未填姓名'}** · 学号 {user.student_id or '未填'}"
-                    f" · 用户名 `{user.username}` · {format_local(user.created_at)}"
+                    f"用户名 `{user.username}` · {format_local(user.created_at)}"
                 )
                 if ok_col.button("通过", key=f"approve_{user.id}", type="primary"):
                     with get_db() as db:
@@ -1963,8 +1961,6 @@ if is_admin:
                 {
                     "ID": user.id,
                     "用户名": user.username,
-                    "姓名": user.display_name or "-",
-                    "学号": user.student_id or "-",
                     "角色": "管理员" if user.role == "admin" else "普通用户",
                     "状态": ACCOUNT_STATUS_LABELS.get(user.status, user.status),
                     "包裹数": package_count,
