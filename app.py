@@ -11,6 +11,7 @@ T04 流程：AI 解析/识别先出预览并留底原始结果，人工核对修
 """
 import calendar as pycalendar
 import hashlib
+import logging
 import os
 import secrets
 from datetime import date
@@ -18,6 +19,8 @@ from datetime import date
 import streamlit as st
 
 st.set_page_config(page_title="快递取件助手", page_icon="📦", layout="centered")
+
+logger = logging.getLogger(__name__)
 
 # services.py 在 import 阶段会校验 .env 并创建 AI 客户端，缺配置会抛 SystemExit。
 # 在 Streamlit 里必须接住，否则服务进程会直接退出。
@@ -283,7 +286,10 @@ def render_auth_page() -> None:
     tab_login, tab_register = st.tabs(["登录", "注册"])
 
     with tab_login:
-        st.caption("没有账号？点上方「注册」页签；第一次使用不需要邀请码。")
+        st.caption(
+            "没有账号？点上方「注册」页签；第一次使用不需要邀请码。"
+            "忘记密码请联系管理员重置。"
+        )
         with st.form("login_form"):
             username = st.text_input("用户名")
             password = st.text_input("密码", type="password")
@@ -363,9 +369,16 @@ with st.sidebar:
     st.caption(
         "数据存储：" + ("云端 Postgres" if IS_POSTGRES else "本地 SQLite（重启/换机不保留）")
     )
-    with get_db() as _db:
-        _left = quota.remaining(_db, current_user.id)
-    st.caption(f"今日 AI 剩余：{_left} / {quota.daily_limit()} 次")
+    quota_slot = st.sidebar.empty()
+
+
+    def refresh_quota_display() -> None:
+        """识别/解析后原地刷新剩余次数，不触发整页重跑。"""
+        with get_db() as _db:
+            left = quota.remaining(_db, current_user.id)
+        quota_slot.caption(f"今日 AI 剩余：{left} / {quota.daily_limit()} 次")
+
+    refresh_quota_display()
 
     with st.expander("修改密码"):
         with st.form("change_password_form"):
@@ -434,7 +447,7 @@ def render_edit_fields(parsed: ParsedPackage, prefix: str, disabled: bool = Fals
     col_a, col_b = st.columns(2)
     return {
         "tracking_number": col_a.text_input(
-            "快递编号",
+            "快递编号（运单号）",
             value=parsed.tracking_number,
             key=f"{prefix}_edit_tracking_number",
             disabled=disabled,
@@ -668,8 +681,9 @@ def confirm_and_save(
             pkg = create_package(
                 db=db, user_id=uid(), source=source, raw_text=raw_text, **confirmed
             )
-    except Exception as e:
-        st.error(f"保存失败：{e}")
+    except Exception:
+        logger.exception("保存包裹失败")
+        st.error("保存失败，请稍后重试。")
         return
 
     st.session_state.pop(f"{prefix}_parsed", None)
@@ -784,9 +798,10 @@ try:
         pending = list_packages(db, uid(), status=STATUS_PENDING)
         calendar_records = list_calendar_records(db, uid())
         qa_packages = list_qa_candidates(db, uid())
-except Exception as e:
+except Exception:
     # 读取失败必须明说，不能伪装成“暂无记录”（T05 保存第 7 条）
-    st.error(f"读取失败：{e}")
+    logger.exception("读取包裹列表失败")
+    st.error("读取失败，请刷新页面后重试。")
     st.stop()
 
 st.markdown(
@@ -869,7 +884,7 @@ with tab_pickup:
                             with st.popover("编辑", use_container_width=True):
                                 with st.form(f"edit_form_{pkg.id}"):
                                     edit_tracking = st.text_input(
-                                        "快递编号",
+                                        "快递编号（运单号）",
                                         pkg.tracking_number,
                                         key=f"edit_tracking_{pkg.id}",
                                     )
@@ -1007,9 +1022,10 @@ with tab_pickup:
                     results = search_packages(
                         db, uid(), keyword=keyword, station=station
                     )
-            except Exception as e:
-                st.session_state["package_search_error"] = str(e)
-                st.error(f"读取失败：{e}")
+            except Exception:
+                logger.exception("搜索包裹失败")
+                st.session_state["package_search_error"] = "读取失败"
+                st.error("读取失败，请稍后重试。")
             else:
                 st.session_state["package_search_results"] = results
                 st.session_state["package_search_done"] = True
@@ -1459,6 +1475,7 @@ with tab_manage:
                             st.session_state["image_source_ref"] = image_ref
                             st.session_state["image_extract_failed"] = False
                             clear_edit_fields("image")
+                            refresh_quota_display()
                         except Exception as e:
                             # 失败留旧结果仅供查看，禁止确认，直到重新识别成功（T04 第 6 条）
                             st.session_state["image_extract_failed"] = True
@@ -1467,6 +1484,7 @@ with tab_manage:
                                     quota.refund(_db, uid())
                             except Exception:
                                 pass
+                            refresh_quota_display()
                             st.error(ai_error_message(e, "识别失败，请稍后重试。"))
 
             img_parsed = st.session_state.get("image_parsed")
@@ -1519,6 +1537,7 @@ with tab_manage:
                         st.session_state["sms_source_ref"] = sms_text  # 结果绑定本次原文
                         st.session_state["sms_extract_failed"] = False
                         clear_edit_fields("sms")  # 新一次提取覆盖旧草稿
+                        refresh_quota_display()
                     except Exception as e:
                         # 请求失败保留旧草稿仅供查看，禁止确认，直到重新解析成功（T04 第 6 条）
                         st.session_state["sms_extract_failed"] = True
@@ -1527,6 +1546,7 @@ with tab_manage:
                                 quota.refund(_db, uid())
                         except Exception:
                             pass
+                        refresh_quota_display()
                         st.error(ai_error_message(e, "解析失败，请稍后重试。"))
 
             sms_parsed = st.session_state.get("sms_parsed")
@@ -1557,7 +1577,7 @@ with tab_manage:
             with st.form("manual_form"):
                 col_a, col_b = st.columns(2)
                 tracking_number = col_a.text_input(
-                    "快递编号（可选）",
+                    "快递编号（运单号，可选）",
                     placeholder="SF1023847592",
                     key="manual_tracking_number",
                 )
@@ -1601,8 +1621,9 @@ with tab_manage:
                             )
                         flash("success", f"✅ 已保存：{pkg.station} · {pkg.pickup_code}")
                         st.rerun()
-                    except Exception as e:
-                        st.error(f"保存失败：{e}。填写内容已保留，可直接重试。")
+                    except Exception:
+                        logger.exception("手动录入保存失败")
+                        st.error("保存失败，填写内容已保留，请稍后重试。")
 
         # 批量导入入口收在单份录入页底部，默认收起
         excel_expander = st.expander("📥 批量导入（高级）：从 Excel 导入多条资料")
@@ -1706,8 +1727,11 @@ with tab_manage:
                                 "请修改后重新上传：\n\n"
                                 + "\n".join(f"- {error}" for error in e.errors)
                             )
-                        except Exception as e:
-                            st.error(f"批量导入失败，本批已回滚：{e}。请检查文件后重新上传。")
+                        except Exception:
+                            logger.exception("批量导入失败")
+                            st.error(
+                                "批量导入失败，本批已回滚。请检查文件后重新上传。"
+                            )
                         else:
                             st.session_state["excel_import_result"] = result
                             st.rerun()

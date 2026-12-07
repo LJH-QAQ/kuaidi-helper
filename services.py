@@ -50,7 +50,7 @@ vision_model = os.environ.get("COURSE_VISION_MODEL", "gpt-4o-mini")
 
 # ── 字段元信息（从参考代码复用） ──
 FIELDS = {
-    "tracking_number": "快递编号",
+    "tracking_number": "快递编号（运单号）",
     "station": "快递驿站",
     "recipient": "收件人",
     "pickup_code": "取件码",
