@@ -299,13 +299,22 @@ def auth_secret() -> str:
     return os.environ.get("APP_SECRET_KEY", "").strip() or secrets.token_urlsafe(48)
 
 
+def delete_session_cookie() -> None:
+    """删除登录 Cookie；组件在 Cookie 已不存在时会抛 KeyError，这里忽略。"""
+    if COOKIE_MANAGER is None:
+        return
+    try:
+        COOKIE_MANAGER.delete(SESSION_COOKIE)
+    except KeyError:
+        pass
+
+
 def resolve_user():
     """先看会话，再尝试用 Cookie 恢复登录态；返回 User 或 None。"""
     # 主动退出后，浏览器端删除 Cookie 是异步的，紧接着的重跑可能还能读到旧 Cookie。
     # 用会话标记拦住这次恢复，避免刚退出就被旧 Cookie 自动登回去。
     if st.session_state.get("auth_logged_out"):
-        if COOKIE_MANAGER is not None:
-            COOKIE_MANAGER.delete(SESSION_COOKIE)
+        delete_session_cookie()
         return None
 
     user_id = st.session_state.get("auth_user_id")
@@ -316,7 +325,7 @@ def resolve_user():
             if user_id:
                 st.session_state["auth_user_id"] = user_id
             else:
-                COOKIE_MANAGER.delete(SESSION_COOKIE)
+                delete_session_cookie()
     if not user_id:
         return None
     with get_db() as db:
@@ -480,8 +489,7 @@ with st.sidebar:
     if st.button("退出登录", use_container_width=True):
         st.session_state["auth_logged_out"] = True
         st.session_state.pop("auth_user_id", None)
-        if COOKIE_MANAGER is not None:
-            COOKIE_MANAGER.delete(SESSION_COOKIE)
+        delete_session_cookie()
         st.rerun()
 
 
