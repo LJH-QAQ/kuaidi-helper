@@ -244,6 +244,13 @@ def auth_secret() -> str:
 
 def resolve_user():
     """先看会话，再尝试用 Cookie 恢复登录态；返回 User 或 None。"""
+    # 主动退出后，浏览器端删除 Cookie 是异步的，紧接着的重跑可能还能读到旧 Cookie。
+    # 用会话标记拦住这次恢复，避免刚退出就被旧 Cookie 自动登回去。
+    if st.session_state.get("auth_logged_out"):
+        if COOKIE_MANAGER is not None:
+            COOKIE_MANAGER.delete(SESSION_COOKIE)
+        return None
+
     user_id = st.session_state.get("auth_user_id")
     if user_id is None and COOKIE_MANAGER is not None:
         token = COOKIE_MANAGER.get(SESSION_COOKIE)
@@ -261,6 +268,7 @@ def resolve_user():
 
 def sign_in(user) -> None:
     """登录成功：写会话和 Cookie，然后整页重跑。"""
+    st.session_state.pop("auth_logged_out", None)
     st.session_state["auth_user_id"] = user.id
     if COOKIE_MANAGER is not None:
         COOKIE_MANAGER.set(
@@ -401,6 +409,7 @@ with st.sidebar:
                 else:
                     st.success("密码已修改，下次登录请用新密码。")
     if st.button("退出登录", use_container_width=True):
+        st.session_state["auth_logged_out"] = True
         st.session_state.pop("auth_user_id", None)
         if COOKIE_MANAGER is not None:
             COOKIE_MANAGER.delete(SESSION_COOKIE)
