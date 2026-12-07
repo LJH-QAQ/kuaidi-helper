@@ -63,6 +63,7 @@ try:
     from core.models import ResultFormatError, validate_result
     from core import dialogue
     from core.qa import QAError, answer_from_document
+    from core.tracking import COMPANY_OPTIONS, TrackingError, query_tracking
 except SystemExit as e:
     st.error(f"配置缺失：{e}")
     st.stop()
@@ -487,6 +488,12 @@ def calendar_counts(packages) -> tuple[dict, dict]:
     return arrivals, pickups
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def cached_tracking(tracking_number: str, com: str = "", phone: str = ""):
+    """缓存 5 分钟，避免重复查询同一单号。"""
+    return query_tracking(tracking_number, com=com or None, phone=phone)
+
+
 def render_record_detail(pkg, *, askable: bool = False) -> None:
     """统一的资料详情：五字段、来源时间与原文，搜索和历史共用。"""
     st.markdown(f"**快递编号：** {pkg.tracking_number}")
@@ -587,8 +594,8 @@ st.markdown(
 )
 
 
-tab_pickup, tab_calendar, tab_manage = st.tabs(
-    ["📦 取件视图", "📅 日历与统计", "🗂 资料管理视图"]
+tab_pickup, tab_calendar, tab_manage, tab_track = st.tabs(
+    ["📦 取件视图", "📅 日历与统计", "🗂 资料管理视图", "🚚 物流跟踪"]
 )
 
 with tab_pickup:
@@ -1501,6 +1508,50 @@ with tab_manage:
                     f" · {STATUS_LABELS.get(p.status, p.status)}"
                 ):
                     render_record_detail(p)
+
+with tab_track:
+    st.subheader("🚚 物流跟踪")
+    st.caption("单号来自已入库包裹，也可以手动输入；轨迹以快递公司返回为准。")
+
+    known = [p for p in all_packages if p.tracking_number != MISSING]
+    options = {"手动输入": ""}
+    for pkg in known:
+        options[f"#{pkg.id} · {pkg.tracking_number} · {pkg.station}"] = pkg.tracking_number
+
+    choice = st.selectbox("选择包裹", list(options), key="track_choice")
+    default_num = options[choice]
+    num = st.text_input(
+        "快递单号",
+        value=default_num,
+        key=f"track_num_{default_num or 'manual'}",
+    )
+    company_choices = {"自动识别（按单号前缀）": ""}
+    for code, name in COMPANY_OPTIONS:
+        company_choices[name] = code
+    company = st.selectbox("快递公司", list(company_choices), key="track_company")
+    com = company_choices[company]
+    phone = st.text_input(
+        "收件人手机号后四位（顺丰等需要，可留空）", key="track_phone"
+    )
+
+    if st.button("查询物流", type="primary", key="track_query"):
+        if not num.strip():
+            st.error("请先填写快递单号")
+        else:
+            try:
+                with st.spinner("查询中…"):
+                    result = cached_tracking(num.strip(), com, phone.strip())
+            except TrackingError as e:
+                st.error(str(e))
+            else:
+                title = result["com_name"] or result["com"]
+                st.markdown(
+                    f"**{title} · {result['state_text']}**"
+                    f" · 共 {len(result['items'])} 条轨迹"
+                )
+                for item in result["items"]:
+                    ts = item.get("ftime") or item.get("time") or ""
+                    st.markdown(f"- `{ts}` {item.get('context', '')}")
 
 st.caption(
     "数据源：SQLite"
