@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 
 import core.qa as qa
 from core import auth, quota
-from database import Base, LoginAttempt, Package, User
+from database import Base, LoginAttempt, Package, SessionLocal, User
 from services import (
     VersionConflictError,
     admin_overview,
@@ -95,6 +95,12 @@ class DbTestCase(unittest.TestCase):
                 pickup_code,
                 raw_text=raw_text,
             )
+
+
+class SessionConfigTests(unittest.TestCase):
+    def test_app_session_keeps_attributes_after_commit(self):
+        """登录/注册出 with 块后还要读 user.status，会话不能提交即过期。"""
+        self.assertFalse(SessionLocal.kw.get("expire_on_commit", True))
 
 
 class IsolationTests(DbTestCase):

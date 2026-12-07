@@ -55,7 +55,15 @@ else:
     )
 
 # Session 工厂
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+# expire_on_commit=False：提交后不立刻过期对象属性。页面里常见“在 with Session 内
+# 登录/注册，出了 with 再读 user.status / user.id”，默认行为会在这里抛
+# DetachedInstanceError。会话本来就短命，保留已读属性不会造成跨请求脏数据。
+SessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    expire_on_commit=False,
+    bind=engine,
+)
 
 # 声明基类
 Base = declarative_base()
