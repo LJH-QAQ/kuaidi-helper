@@ -400,8 +400,8 @@ def render_auth_page() -> None:
         with st.form("register_form"):
             invite = st.text_input(
                 "邀请码",
-                placeholder="首个账号留空；之后填管理员发的邀请码",
-                help="首个账号可留空，之后由管理员发放",
+                placeholder="管理员提供的邀请码",
+                help="首个账号可留空；其他同学请填写管理员提供的邀请码",
             )
             student_id = st.text_input("学号", help="用于管理员核对")
             new_username = st.text_input("用户名")
