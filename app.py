@@ -13,7 +13,7 @@ import calendar as pycalendar
 import hashlib
 import os
 import secrets
-from datetime import date, datetime
+from datetime import date
 
 import streamlit as st
 
@@ -42,6 +42,7 @@ try:
         aging_info,
         format_duration,
         format_local,
+        local_now,
         pending_sort_key,
         find_duplicate,
         FIELDS,
@@ -1206,7 +1207,7 @@ with tab_calendar:
     timeline = [(pkg, arrival_at(pkg), pickup_at(pkg)) for pkg in all_packages]
 
     record_dates = list(arrival_map) + list(pickup_map)
-    years = sorted({value.year for value in record_dates} | {datetime.now().year})
+    years = sorted({value.year for value in record_dates} | {local_now().year})
     year_col, month_col = st.columns(2)
     selected_year = year_col.selectbox(
         "年份", years, index=len(years) - 1, key="calendar_year"
@@ -1214,7 +1215,7 @@ with tab_calendar:
     months_with_records = {
         value.month for value in record_dates if value.year == selected_year
     }
-    current_month = datetime.now().month
+    current_month = local_now().month
     default_month = (
         current_month
         if current_month in months_with_records
@@ -1312,7 +1313,9 @@ with tab_calendar:
         st.info("这个月还没有入库或取件记录。")
     else:
         default_day = (
-            date.today() if date.today() in activity_days else activity_days[0]
+            local_now().date()
+            if local_now().date() in activity_days
+            else activity_days[0]
         )
         selected_day = st.selectbox(
             "选择日期",
@@ -1703,7 +1706,7 @@ with tab_manage:
                     export_records = list_packages(db, uid(), status_value)
                 st.session_state["history_export"] = (
                     build_packages_excel(export_records),
-                    f"快递资料_{status_filter}_{date.today().isoformat()}.xlsx",
+                    f"快递资料_{status_filter}_{quota.today_key()}.xlsx",
                 )
             export_file = st.session_state.get("history_export")
             if export_file:

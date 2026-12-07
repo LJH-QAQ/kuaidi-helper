@@ -149,17 +149,23 @@ def check_missing_fields(parsed: ParsedPackage) -> list[str]:
 # 时间与滞留：库里的 UTC 时间统一转本地，并计算待取件滞留时长
 # ═══════════════════════════════════════════════════════════════
 
-_LOCAL_TZ = datetime.now().astimezone().tzinfo
+# 面向国内用户固定北京时间：云服务器默认 UTC，直接用系统时区会慢 8 小时
+_LOCAL_TZ = timezone(timedelta(hours=8))
 STALE_AFTER = timedelta(hours=24)
 
 
 def as_local(value: datetime | None) -> datetime | None:
-    """数据库存的是 UTC 朴素时间，展示和比较前统一转成本机时区。"""
+    """数据库存的是 UTC 朴素时间，展示和比较前统一转成北京时间。"""
     if value is None:
         return None
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return value.astimezone(_LOCAL_TZ)
+
+
+def local_now() -> datetime:
+    """当前北京时间（带时区），日历和导出统一用它判断“今天”。"""
+    return datetime.now(_LOCAL_TZ)
 
 
 def format_local(value: datetime | None, fmt: str = "%Y-%m-%d %H:%M") -> str:
