@@ -14,10 +14,14 @@ class QAError(Exception):
     """问答输入、模型响应或原文引文不符合要求。"""
 
 
-def get_job(record_id):
-    """按 T08 契约读取单条记录；在快递项目中对应一个 Package。"""
+def get_job(record_id, user_id):
+    """按 T08 契约读取属于当前用户的单条记录；别人的记录当作不存在。"""
     with SessionLocal() as db:
-        package = db.get(Package, record_id)
+        package = (
+            db.query(Package)
+            .filter(Package.id == record_id, Package.user_id == user_id)
+            .first()
+        )
         if package is None:
             return None
         return PackageResponse.model_validate(package).model_dump()
@@ -30,12 +34,12 @@ def _get_client_and_model():
     return client, text_model
 
 
-def prepare_context(record_id, question):
+def prepare_context(record_id, question, user_id):
     """读取并检查问答上下文，返回记录字典和去掉首尾空格的问题。"""
     if not isinstance(question, str) or not question.strip():
         raise QAError("问题不能为空")
 
-    document = get_job(record_id)
+    document = get_job(record_id, user_id)
     if document is None:
         raise QAError("没有找到这条快递资料")
 
@@ -113,9 +117,11 @@ def validate_answer(payload, raw_text):
     return validated
 
 
-def answer_from_document(record_id, question, history=None, package_hint=""):
+def answer_from_document(
+    record_id, question, user_id, history=None, package_hint=""
+):
     """完成读取原文、请求模型和引文校验，不修改数据库。"""
-    document, cleaned_question = prepare_context(record_id, question)
+    document, cleaned_question = prepare_context(record_id, question, user_id)
     payload = request_answer(
         document["raw_text"],
         cleaned_question,

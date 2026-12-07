@@ -16,3 +16,4 @@ __pycache__/
 Git/
 .conda/
 packages.db
+packages_dev.db

@@ -33,6 +33,7 @@ class PackageQATests(unittest.TestCase):
         self.original = "取件码：6-3-A18\n请在3日内到东华路12号菜鸟驿站取件。"
         with self.Session() as db:
             first = Package(
+                user_id=1,
                 tracking_number="SF001",
                 station="东华路12号菜鸟驿站",
                 recipient="李华",
@@ -42,6 +43,7 @@ class PackageQATests(unittest.TestCase):
                 source="ai_sms",
             )
             second = Package(
+                user_id=1,
                 tracking_number="SF002",
                 station="校园服务中心驿站",
                 recipient="王敏",
@@ -81,7 +83,7 @@ class PackageQATests(unittest.TestCase):
         with patch.object(
             qa, "_get_client_and_model", return_value=(client, "mock-model")
         ):
-            document, result = qa.answer_from_document(self.record_id, "  取件码？  ")
+            document, result = qa.answer_from_document(self.record_id, "  取件码？  ", 1)
 
         self.assertEqual(document["id"], self.record_id)
         self.assertEqual(document["source"], "ai_sms")
@@ -107,7 +109,7 @@ class PackageQATests(unittest.TestCase):
             "request_answer",
             return_value=self.response(["B-002"], "取件码是 B-002。"),
         ):
-            document, _ = qa.answer_from_document(self.other_id, "取件码？")
+            document, _ = qa.answer_from_document(self.other_id, "取件码？", 1)
         self.assertEqual(
             (document["id"], document["source"], document["station"]),
             (self.other_id, "excel", "校园服务中心驿站"),
@@ -148,11 +150,11 @@ class PackageQATests(unittest.TestCase):
         with patch.object(qa, "request_answer") as ask:
             for record_id, question in [(self.record_id, "  "), (-1, "问题？")]:
                 with self.subTest(record_id=record_id), self.assertRaises(qa.QAError):
-                    qa.answer_from_document(record_id, question)
+                    qa.answer_from_document(record_id, question, 1)
             for text in ["   ", "字" * (qa.MAX_DOC_CHARS + 1)]:
                 with patch.object(qa, "get_job", return_value={"raw_text": text}):
                     with self.assertRaises(qa.QAError):
-                        qa.answer_from_document(self.record_id, "问题？")
+                        qa.answer_from_document(self.record_id, "问题？", 1)
             ask.assert_not_called()
 
     def test_document_length_boundary(self):
@@ -161,7 +163,7 @@ class PackageQATests(unittest.TestCase):
             with patch.object(
                 qa, "request_answer", return_value=self.response(["字"], "原文有字。")
             ):
-                _, result = qa.answer_from_document(self.record_id, "原文有什么？")
+                _, result = qa.answer_from_document(self.record_id, "原文有什么？", 1)
         self.assertEqual(result["evidence"], ["字"])
         self.assertGreaterEqual(qa.MAX_DOC_CHARS, 2909)
 
@@ -170,7 +172,7 @@ class PackageQATests(unittest.TestCase):
             qa, "_get_client_and_model", side_effect=RuntimeError("模拟内部配置")
         ):
             with self.assertRaisesRegex(qa.QAError, "调用模型失败") as err:
-                qa.answer_from_document(self.record_id, "问题？")
+                qa.answer_from_document(self.record_id, "问题？", 1)
         self.assertNotIn("模拟内部配置", str(err.exception))
 
 

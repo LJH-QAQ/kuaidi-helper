@@ -165,8 +165,8 @@ class BatchImportTests(unittest.TestCase):
     def test_import_then_repeat_skips_all_seven_field_duplicates(self):
         rows = [sample(1), sample(1), sample(2)]
         with self.Session() as db:
-            first = import_packages(db, rows)
-            second = import_packages(db, rows)
+            first = import_packages(db, 1, rows)
+            second = import_packages(db, 1, rows)
 
             self.assertEqual(
                 first,
@@ -182,7 +182,7 @@ class BatchImportTests(unittest.TestCase):
         rows = [sample(1), sample(1, source="another_source")]
 
         with self.Session() as db:
-            result = import_packages(db, rows)
+            result = import_packages(db, 1, rows)
 
             self.assertEqual(result["added"], 2)
             self.assertEqual(result["skipped"], 0)
@@ -193,7 +193,7 @@ class BatchImportTests(unittest.TestCase):
 
         with self.Session() as db:
             with self.assertRaises(ImportValidationError):
-                import_packages(db, rows)
+                import_packages(db, 1, rows)
             self.assertEqual(db.query(Package).count(), 0)
 
     def test_database_error_rolls_back_partial_inserts(self):
@@ -210,10 +210,11 @@ class BatchImportTests(unittest.TestCase):
             )
 
         with self.Session() as db:
-            import_packages(db, [sample(0)])
+            import_packages(db, 1, [sample(0)])
             with self.assertRaises(IntegrityError):
                 import_packages(
                     db,
+                    1,
                     [sample(1), sample(2, pickup_code="FAIL")],
                 )
             self.assertEqual(db.query(Package).count(), 1)
@@ -227,6 +228,7 @@ class BatchImportTests(unittest.TestCase):
         with self.Session() as db:
             package = create_package(
                 db=db,
+                user_id=1,
                 tracking_number=row["tracking_number"],
                 station=row["station"],
                 recipient=row["recipient"],

@@ -12,6 +12,7 @@ T04 流程：AI 解析/识别先出预览并留底原始结果，人工核对修
 import calendar as pycalendar
 import hashlib
 import os
+import secrets
 from datetime import date, datetime
 
 import streamlit as st
@@ -21,13 +22,15 @@ st.set_page_config(page_title="快递取件助手", page_icon="📦", layout="ce
 # services.py 在 import 阶段会校验 .env 并创建 AI 客户端，缺配置会抛 SystemExit。
 # 在 Streamlit 里必须接住，否则服务进程会直接退出。
 try:
-    from database import SessionLocal, init_db
+    from database import IS_POSTGRES, SessionLocal, User, init_db
     from services import (
         parse_sms,
         recognize_image,
         create_package,
         import_packages,
         list_packages,
+        count_packages,
+        build_packages_excel,
         search_packages,
         complete_package,
         update_package,
@@ -61,8 +64,9 @@ try:
         validate_rows,
     )
     from core.models import ResultFormatError, validate_result
-    from core import dialogue
+    from core import auth, dialogue, quota
     from core.qa import QAError, answer_from_document
+    from core.quota import QuotaExceeded
     from core.tracking import COMPANY_OPTIONS, TrackingError, query_tracking
 except SystemExit as e:
     st.error(f"配置缺失：{e}")
@@ -188,6 +192,12 @@ SOURCE_LABELS = {
     "excel": "Excel 批量导入",
 }
 
+# 图片整张转 base64 发给视觉模型，超过这个大小直接拒绝，避免请求过大和费用失控
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+
+# 历史资料每页条数
+HISTORY_PAGE_SIZE = 20
+
 STATUS_LABELS = {
     STATUS_PENDING: "待取件",
     STATUS_COMPLETED: "已取件",
@@ -197,6 +207,159 @@ STATUS_LABELS = {
 def get_db():
     """每次脚本执行新建一个 Session，用完自动关闭。"""
     return SessionLocal()
+
+
+# ═══════════════════════════════════════════════════════════════
+# 登录门禁：未登录时只渲染登录/注册，不读取任何包裹数据
+# ═══════════════════════════════════════════════════════════════
+try:
+    import extra_streamlit_components as stx
+except Exception:  # 组件缺失时退化为“仅当前会话有效”的登录
+    stx = None
+
+SESSION_COOKIE = "kdzs_session"
+SESSION_DAYS = 7
+COOKIE_MANAGER = stx.CookieManager(key="kdzs_cookie_manager") if stx else None
+
+
+@st.cache_resource(show_spinner=False)
+def auth_secret() -> str:
+    """令牌签名密钥：优先用 APP_SECRET_KEY，否则每个进程随机生成。"""
+    return os.environ.get("APP_SECRET_KEY", "").strip() or secrets.token_urlsafe(48)
+
+
+def resolve_user():
+    """先看会话，再尝试用 Cookie 恢复登录态；返回 User 或 None。"""
+    user_id = st.session_state.get("auth_user_id")
+    if user_id is None and COOKIE_MANAGER is not None:
+        token = COOKIE_MANAGER.get(SESSION_COOKIE)
+        if token:
+            user_id = auth.read_token(token, auth_secret())
+            if user_id:
+                st.session_state["auth_user_id"] = user_id
+            else:
+                COOKIE_MANAGER.delete(SESSION_COOKIE)
+    if not user_id:
+        return None
+    with get_db() as db:
+        return db.get(User, user_id)
+
+
+def sign_in(user) -> None:
+    """登录成功：写会话和 Cookie，然后整页重跑。"""
+    st.session_state["auth_user_id"] = user.id
+    if COOKIE_MANAGER is not None:
+        COOKIE_MANAGER.set(
+            SESSION_COOKIE,
+            auth.issue_token(user.id, auth_secret()),
+            max_age=SESSION_DAYS * 24 * 3600,
+        )
+    st.rerun()
+
+
+def render_auth_page() -> None:
+    """登录 / 注册两页签；注册首个账号不需要邀请码。"""
+    st.markdown(
+        """
+        <div class="hero">
+          <h2>📦 快递取件助手</h2>
+          <p>登录后每个人只能看到自己录入的包裹和问答记录。</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    tab_login, tab_register = st.tabs(["登录", "注册"])
+
+    with tab_login:
+        with st.form("login_form"):
+            username = st.text_input("用户名")
+            password = st.text_input("密码", type="password")
+            submitted = st.form_submit_button(
+                "登录", type="primary", use_container_width=True
+            )
+        if submitted:
+            if not username.strip() or not password:
+                st.error("请填写用户名和密码")
+            else:
+                with get_db() as db:
+                    user = auth.authenticate(db, username, password)
+                if user is None:
+                    st.error("用户名或密码错误")
+                else:
+                    sign_in(user)
+
+    with tab_register:
+        if not auth.allowed_invite_codes():
+            st.caption("当前未配置邀请码：只有第一个注册的账号可以直接创建（管理员）。")
+        with st.form("register_form"):
+            invite = st.text_input("邀请码", help="首个账号可留空，之后由管理员发放")
+            new_username = st.text_input("用户名")
+            new_password = st.text_input("密码", type="password")
+            repeat_password = st.text_input("确认密码", type="password")
+            submitted = st.form_submit_button(
+                "注册并登录", type="primary", use_container_width=True
+            )
+        if submitted:
+            if new_password != repeat_password:
+                st.error("两次输入的密码不一致")
+            else:
+                with get_db() as db:
+                    user, problem = auth.register_user(
+                        db, new_username, new_password, invite
+                    )
+                if problem:
+                    st.error(problem)
+                else:
+                    sign_in(user)
+
+
+current_user = resolve_user()
+if current_user is None:
+    render_auth_page()
+    st.stop()
+
+
+def uid() -> int:
+    """当前登录用户 id；页面里所有业务查询都要带上它。"""
+    return int(st.session_state["auth_user_id"])
+
+
+with st.sidebar:
+    st.caption("当前账号")
+    st.markdown(f"**{current_user.username}**")
+    st.caption(
+        "数据存储：" + ("云端 Postgres" if IS_POSTGRES else "本地 SQLite（重启/换机不保留）")
+    )
+    with get_db() as _db:
+        _left = quota.remaining(_db, current_user.id)
+    st.caption(f"今日 AI 剩余：{_left} / {quota.daily_limit()} 次")
+
+    with st.expander("修改密码"):
+        with st.form("change_password_form"):
+            old_password = st.text_input("旧密码", type="password")
+            new_password = st.text_input("新密码（至少 6 位）", type="password")
+            confirm_password = st.text_input("确认新密码", type="password")
+            change_submit = st.form_submit_button("修改密码", use_container_width=True)
+        if change_submit:
+            if not old_password or not new_password:
+                st.error("请填写旧密码和新密码")
+            elif new_password != confirm_password:
+                st.error("两次输入的新密码不一致")
+            else:
+                with get_db() as _db:
+                    problem = auth.change_password(
+                        _db, current_user.id, old_password, new_password
+                    )
+                if problem:
+                    st.error(problem)
+                else:
+                    st.success("密码已修改，下次登录请用新密码。")
+    if st.button("退出登录", use_container_width=True):
+        st.session_state.pop("auth_user_id", None)
+        if COOKIE_MANAGER is not None:
+            COOKIE_MANAGER.delete(SESSION_COOKIE)
+        st.rerun()
 
 
 def flash(kind: str, message: str) -> None:
@@ -397,6 +560,7 @@ def run_dialogue_action(action: dict, qa_by_id: dict) -> None:
             result = answer_from_document(
                 record_id,
                 question,
+                uid(),
                 history=dialogue.history(ss),
                 package_hint=dialogue.package_hint(ss),
             )
@@ -411,6 +575,7 @@ def run_dialogue_action(action: dict, qa_by_id: dict) -> None:
                 with get_db() as db:
                     save_qa_history(
                         db,
+                        uid(),
                         record_id,
                         question,
                         result[1],
@@ -451,7 +616,7 @@ def confirm_and_save(
     try:
         with get_db() as db:
             duplicate = find_duplicate(
-                db, confirmed["tracking_number"], confirmed["pickup_code"]
+                db, uid(), confirmed["tracking_number"], confirmed["pickup_code"]
             )
             if duplicate is not None:
                 st.warning(
@@ -462,7 +627,9 @@ def confirm_and_save(
                     "本次未保存。"
                 )
                 return
-            pkg = create_package(db=db, source=source, raw_text=raw_text, **confirmed)
+            pkg = create_package(
+                db=db, user_id=uid(), source=source, raw_text=raw_text, **confirmed
+            )
     except Exception as e:
         st.error(f"保存失败：{e}")
         return
@@ -581,7 +748,7 @@ if pending_flash:
 # ── 读取数据并展示统计（两个视图共用同一份数据） ──
 try:
     with get_db() as db:
-        all_packages = list_packages(db)  # 全部记录：待取件 + 已取件
+        all_packages = list_packages(db, uid())  # 本人记录：待取件 + 已取件
         pending = [p for p in all_packages if p.status == STATUS_PENDING]
         completed = [p for p in all_packages if p.status == STATUS_COMPLETED]
 except Exception as e:
@@ -657,7 +824,7 @@ with tab_pickup:
                                 use_container_width=True,
                             ):
                                 with get_db() as db:
-                                    complete_package(db, pkg.id)
+                                    complete_package(db, uid(), pkg.id)
                                 flash("success", f"✅ 已取件：{pkg.pickup_code}")
                                 st.rerun()
 
@@ -715,6 +882,7 @@ with tab_pickup:
                                             with get_db() as db:
                                                 duplicate = find_duplicate(
                                                     db,
+                                                    uid(),
                                                     updated["tracking_number"],
                                                     updated["pickup_code"],
                                                     exclude_id=pkg.id,
@@ -726,7 +894,9 @@ with tab_pickup:
                                                         f"{duplicate.pickup_code}，未保存修改。"
                                                     )
                                                 else:
-                                                    update_package(db, pkg.id, **updated)
+                                                    update_package(
+                                                        db, uid(), pkg.id, **updated
+                                                    )
                                                     flash(
                                                         "success",
                                                         f"已更新：{updated['pickup_code']}",
@@ -741,7 +911,7 @@ with tab_pickup:
                                     type="primary",
                                 ):
                                     with get_db() as db:
-                                        delete_package(db, pkg.id)
+                                        delete_package(db, uid(), pkg.id)
                                     flash("success", f"已删除：{pkg.pickup_code}")
                                     st.rerun()
 
@@ -785,7 +955,9 @@ with tab_pickup:
         else:
             try:
                 with get_db() as db:
-                    results = search_packages(db, keyword=keyword, station=station)
+                    results = search_packages(
+                        db, uid(), keyword=keyword, station=station
+                    )
             except Exception as e:
                 st.session_state["package_search_error"] = str(e)
                 st.error(f"读取失败：{e}")
@@ -986,7 +1158,7 @@ with tab_pickup:
                 try:
                     with get_db() as db:
                         recent_rounds = list_qa_history(
-                            db, record_id_now, limit=dialogue.MAX_HISTORY
+                            db, uid(), record_id_now, limit=dialogue.MAX_HISTORY
                         )
                 except Exception:
                     recent_rounds = []
@@ -1219,22 +1391,33 @@ with tab_manage:
             if image_submit:
                 if uploaded is None:
                     st.error("请先选择一张图片")
+                elif uploaded.size > MAX_IMAGE_BYTES:
+                    st.error("图片超过 5MB，请压缩或裁剪后再上传。")
                 else:
                     try:
-                        with st.spinner("AI 识别中…"):
-                            parsed = recognize_image(
-                                uploaded.getvalue(),
-                                uploaded.type or "image/jpeg",
-                            )
-                        st.session_state["image_parsed"] = parsed
-                        st.session_state["image_source_ref"] = image_ref
-                        st.session_state["image_extract_failed"] = False
-                        clear_edit_fields("image")
-                        st.rerun()
-                    except Exception as e:
-                        # 失败留旧结果仅供查看，禁止确认，直到重新识别成功（T04 第 6 条）
-                        st.session_state["image_extract_failed"] = True
-                        st.error(ai_error_message(e, "识别失败，请稍后重试。"))
+                        with get_db() as _db:
+                            quota.consume(_db, uid())
+                    except QuotaExceeded:
+                        st.error(
+                            f"今日 AI 次数已用完（每天 {quota.daily_limit()} 次），"
+                            "请改用手动录入，明天再试。"
+                        )
+                    else:
+                        try:
+                            with st.spinner("AI 识别中…"):
+                                parsed = recognize_image(
+                                    uploaded.getvalue(),
+                                    uploaded.type or "image/jpeg",
+                                )
+                            st.session_state["image_parsed"] = parsed
+                            st.session_state["image_source_ref"] = image_ref
+                            st.session_state["image_extract_failed"] = False
+                            clear_edit_fields("image")
+                            st.rerun()
+                        except Exception as e:
+                            # 失败留旧结果仅供查看，禁止确认，直到重新识别成功（T04 第 6 条）
+                            st.session_state["image_extract_failed"] = True
+                            st.error(ai_error_message(e, "识别失败，请稍后重试。"))
 
             img_parsed = st.session_state.get("image_parsed")
             if img_parsed:
@@ -1271,16 +1454,25 @@ with tab_manage:
             # 页面上只有这个按钮会请求 AI；修改、确认、取消都不会重新调用模型
             if st.button("解析预览", type="primary", disabled=not sms_text.strip()):
                 try:
-                    with st.spinner("AI 解析中…"):
-                        parsed = parse_sms(sms_text)
-                    st.session_state["sms_parsed"] = parsed
-                    st.session_state["sms_source_ref"] = sms_text  # 结果绑定本次原文
-                    st.session_state["sms_extract_failed"] = False
-                    clear_edit_fields("sms")  # 新一次提取覆盖旧草稿
-                except Exception as e:
-                    # 请求失败保留旧草稿仅供查看，禁止确认，直到重新解析成功（T04 第 6 条）
-                    st.session_state["sms_extract_failed"] = True
-                    st.error(ai_error_message(e, "解析失败，请稍后重试。"))
+                    with get_db() as _db:
+                        quota.consume(_db, uid())
+                except QuotaExceeded:
+                    st.error(
+                        f"今日 AI 次数已用完（每天 {quota.daily_limit()} 次），"
+                        "请改用手动录入，明天再试。"
+                    )
+                else:
+                    try:
+                        with st.spinner("AI 解析中…"):
+                            parsed = parse_sms(sms_text)
+                        st.session_state["sms_parsed"] = parsed
+                        st.session_state["sms_source_ref"] = sms_text  # 结果绑定本次原文
+                        st.session_state["sms_extract_failed"] = False
+                        clear_edit_fields("sms")  # 新一次提取覆盖旧草稿
+                    except Exception as e:
+                        # 请求失败保留旧草稿仅供查看，禁止确认，直到重新解析成功（T04 第 6 条）
+                        st.session_state["sms_extract_failed"] = True
+                        st.error(ai_error_message(e, "解析失败，请稍后重试。"))
 
             sms_parsed = st.session_state.get("sms_parsed")
             if sms_parsed:
@@ -1344,6 +1536,7 @@ with tab_manage:
                         with get_db() as db:
                             pkg = create_package(
                                 db=db,
+                                user_id=uid(),
                                 tracking_number=tracking_number.strip() or MISSING,
                                 station=station.strip(),
                                 pickup_code=pickup_code.strip(),
@@ -1451,7 +1644,7 @@ with tab_manage:
                             )
                             validate_rows(confirmed_rows, sheet_name=confirm_sheet)
                             with get_db() as db:
-                                result = import_packages(db, confirmed_rows)
+                                result = import_packages(db, uid(), confirmed_rows)
                         except ImportValidationError as e:
                             st.error(
                                 "文件重新检查未通过，未写入数据库。"
@@ -1464,7 +1657,7 @@ with tab_manage:
                             st.session_state["excel_import_result"] = result
                             st.rerun()
 
-    # ── 历史资料：全部记录合并成一张表，用状态筛选（只读） ──
+    # ── 历史资料：按状态筛选 + 分页展示（只读），支持导出 Excel ──
     with tab_history:
         status_filter = st.radio(
             "记录状态",
@@ -1472,17 +1665,74 @@ with tab_manage:
             horizontal=True,
             key="history_status_filter",
         )
-        if status_filter == "待取件":
-            history_records = pending
-        elif status_filter == "已取件":
-            history_records = completed
-        else:
-            history_records = all_packages
+        status_value = {
+            "全部": None,
+            "待取件": STATUS_PENDING,
+            "已取件": STATUS_COMPLETED,
+        }[status_filter]
 
-        st.markdown(f"**📚 历史资料（{status_filter} {len(history_records)} 条）**")
-        if not history_records:
+        # 换筛选条件时回到第 1 页，并作废上一次生成的导出文件
+        if st.session_state.get("history_filter_seen") != status_filter:
+            st.session_state["history_page"] = 1
+            st.session_state["history_filter_seen"] = status_filter
+            st.session_state.pop("history_export", None)
+
+        with get_db() as db:
+            total = count_packages(db, uid(), status_value)
+            pages = max((total + HISTORY_PAGE_SIZE - 1) // HISTORY_PAGE_SIZE, 1)
+            page = max(1, min(int(st.session_state.get("history_page", 1)), pages))
+            st.session_state["history_page"] = page
+            history_records = list_packages(
+                db,
+                uid(),
+                status_value,
+                limit=HISTORY_PAGE_SIZE,
+                offset=(page - 1) * HISTORY_PAGE_SIZE,
+            )
+
+        st.markdown(f"**📚 历史资料（{status_filter} {total} 条）**")
+
+        with st.expander("⬇️ 导出 Excel"):
+            st.caption("导出当前筛选条件下的全部记录（不只是本页）。")
+            if st.button("生成导出文件", key="history_export_prepare"):
+                with get_db() as db:
+                    export_records = list_packages(db, uid(), status_value)
+                st.session_state["history_export"] = (
+                    build_packages_excel(export_records),
+                    f"快递资料_{status_filter}_{date.today().isoformat()}.xlsx",
+                )
+            export_file = st.session_state.get("history_export")
+            if export_file:
+                st.download_button(
+                    "下载 Excel 文件",
+                    data=export_file[0],
+                    file_name=export_file[1],
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="history_export_download",
+                )
+
+        if not total:
             st.caption("暂无记录")
         else:
+            col_prev, col_info, col_next = st.columns([1, 2, 1])
+            if col_prev.button(
+                "← 上一页",
+                disabled=page <= 1,
+                key="history_prev",
+                use_container_width=True,
+            ):
+                st.session_state["history_page"] = page - 1
+                st.rerun()
+            col_info.caption(f"第 {page} / {pages} 页（每页 {HISTORY_PAGE_SIZE} 条）")
+            if col_next.button(
+                "下一页 →",
+                disabled=page >= pages,
+                key="history_next",
+                use_container_width=True,
+            ):
+                st.session_state["history_page"] = page + 1
+                st.rerun()
+
             st.dataframe(
                 [
                     {

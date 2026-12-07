@@ -6,10 +6,12 @@ import base64
 import json
 import os
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import OpenAI
+from openpyxl import Workbook
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -212,14 +214,16 @@ def pending_sort_key(pkg, now: datetime | None = None):
 
 def find_duplicate(
     db: Session,
+    user_id: int,
     tracking_number: str,
     pickup_code: str,
     exclude_id: int | None = None,
 ):
-    """按编号 + 取件码查重；编号为“未提及”时不参与去重。"""
+    """按编号 + 取件码查重；编号为“未提及”时不参与去重。只在本人资料里查。"""
     if tracking_number == MISSING or not tracking_number or not pickup_code:
         return None
     query = db.query(Package).filter(
+        Package.user_id == user_id,
         Package.tracking_number == tracking_number,
         Package.pickup_code == pickup_code,
     )
@@ -234,6 +238,7 @@ def find_duplicate(
 
 def create_package(
     db: Session,
+    user_id: int,
     tracking_number: str,
     station: str,
     pickup_code: str,
@@ -243,8 +248,9 @@ def create_package(
     raw_text: str | None = None,
     arrival_time: datetime | None = None,
 ) -> Package:
-    """创建一条包裹记录"""
+    """创建一条包裹记录，归属指定用户"""
     pkg = Package(
+        user_id=user_id,
         tracking_number=tracking_number or MISSING,
         station=station or MISSING,
         recipient=recipient or MISSING,
@@ -261,14 +267,17 @@ def create_package(
     return pkg
 
 
-def import_packages(db: Session, rows: list[dict]) -> dict:
-    """七字段完全相同的记录跳过，整批只提交一次，失败全部回滚。"""
+def import_packages(db: Session, user_id: int, rows: list[dict]) -> dict:
+    """七字段完全相同的记录跳过，整批只提交一次，失败全部回滚。
+
+    去重范围只限本人已有资料，不同用户可以导入同一批数据。
+    """
     validate_rows(rows)
     try:
-        before = db.query(Package).count()
+        before = db.query(Package).filter(Package.user_id == user_id).count()
         seen = {
             tuple(getattr(pkg, name) for name in IMPORT_FIELDS)
-            for pkg in db.query(Package).all()
+            for pkg in db.query(Package).filter(Package.user_id == user_id).all()
         }
         added = 0
         skipped = 0
@@ -279,6 +288,7 @@ def import_packages(db: Session, rows: list[dict]) -> dict:
                 continue
             db.add(
                 Package(
+                    user_id=user_id,
                     **{name: row[name] for name in IMPORT_FIELDS},
                     arrival_time=datetime.utcnow(),
                     status=STATUS_PENDING,
@@ -288,7 +298,7 @@ def import_packages(db: Session, rows: list[dict]) -> dict:
             added += 1
 
         db.flush()
-        after = db.query(Package).count()
+        after = db.query(Package).filter(Package.user_id == user_id).count()
         db.commit()
     except Exception:
         db.rollback()
@@ -302,22 +312,99 @@ def import_packages(db: Session, rows: list[dict]) -> dict:
     }
 
 
-def list_packages(db: Session, status: str | None = None) -> list[Package]:
-    """列出所有包裹，可按状态过滤"""
-    query = db.query(Package).order_by(Package.created_at.desc())
+def list_packages(
+    db: Session,
+    user_id: int,
+    status: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[Package]:
+    """列出某个用户的包裹，可按状态过滤；limit/offset 用于分页。
+
+    排序加 id 兜底，避免入库时间相同导致翻页重复或漏项。
+    """
+    query = db.query(Package).filter(Package.user_id == user_id)
+    query = query.order_by(Package.created_at.desc(), Package.id.desc())
     if status:
         query = query.filter(Package.status == status)
+    if offset:
+        query = query.offset(offset)
+    if limit is not None:
+        query = query.limit(limit)
     return query.all()
 
 
-def search_packages(db: Session, keyword: str = "", station: str = "") -> list[Package]:
-    """按关键词和驿站查找候选记录；特殊字符按字面匹配，全程只读。"""
+def count_packages(db: Session, user_id: int, status: str | None = None) -> int:
+    """统计某个用户的包裹总数，可按状态过滤。"""
+    query = db.query(Package).filter(Package.user_id == user_id)
+    if status:
+        query = query.filter(Package.status == status)
+    return query.count()
+
+
+EXPORT_HEADERS = (
+    "编号",
+    "快递编号",
+    "驿站",
+    "收件人",
+    "取件码",
+    "取件时限",
+    "状态",
+    "来源",
+    "入库时间",
+    "取件时间",
+    "原始短信",
+)
+_STATUS_TEXT = {"pending": "待取件", "completed": "已取件"}
+_SOURCE_TEXT = {
+    "image": "图片识别",
+    "ai_sms": "AI 解析",
+    "manual": "手动录入",
+    "excel": "Excel 导入",
+}
+
+
+def build_packages_excel(packages: list[Package]) -> bytes:
+    """把包裹记录导出成 xlsx 字节流，供页面下载按钮直接使用。"""
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "历史资料"
+    sheet.append(list(EXPORT_HEADERS))
+    for pkg in packages:
+        sheet.append(
+            [
+                pkg.id,
+                pkg.tracking_number,
+                pkg.station,
+                pkg.recipient,
+                pkg.pickup_code,
+                pkg.deadline,
+                _STATUS_TEXT.get(pkg.status, pkg.status),
+                _SOURCE_TEXT.get(pkg.source, pkg.source),
+                format_local(arrival_at(pkg)),
+                format_local(pickup_at(pkg)),
+                pkg.raw_text or "",
+            ]
+        )
+    sheet.freeze_panes = "A2"
+    widths = (8, 20, 22, 10, 12, 16, 10, 10, 18, 18, 40)
+    for index, width in enumerate(widths, start=1):
+        sheet.column_dimensions[sheet.cell(row=1, column=index).column_letter].width = width
+    buffer = BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+def search_packages(
+    db: Session, user_id: int, keyword: str = "", station: str = ""
+) -> list[Package]:
+    """在本人资料里按关键词和驿站查找候选记录；特殊字符按字面匹配，全程只读。"""
     keyword = keyword.strip()
     station = station.strip()
     if not keyword and not station:
         return []
 
-    query = db.query(Package)
+    query = db.query(Package).filter(Package.user_id == user_id)
     if keyword:
         fields = (
             Package.tracking_number,
@@ -334,14 +421,18 @@ def search_packages(db: Session, keyword: str = "", station: str = "") -> list[P
     return query.order_by(Package.id.desc()).all()
 
 
-def get_package(db: Session, package_id: int) -> Package | None:
-    """按 ID 查单条"""
-    return db.query(Package).filter(Package.id == package_id).first()
+def get_package(db: Session, user_id: int, package_id: int) -> Package | None:
+    """按 ID 查本人单条记录；查别人的 id 一律当作不存在"""
+    return (
+        db.query(Package)
+        .filter(Package.id == package_id, Package.user_id == user_id)
+        .first()
+    )
 
 
-def complete_package(db: Session, package_id: int) -> Package | None:
+def complete_package(db: Session, user_id: int, package_id: int) -> Package | None:
     """标记已取件"""
-    pkg = get_package(db, package_id)
+    pkg = get_package(db, user_id, package_id)
     if pkg and pkg.status == STATUS_PENDING:
         pkg.status = STATUS_COMPLETED
         pkg.completed_at = datetime.utcnow()
@@ -350,12 +441,14 @@ def complete_package(db: Session, package_id: int) -> Package | None:
     return pkg
 
 
-def update_package(db: Session, package_id: int, **kwargs) -> Package | None:
-    """编辑包裹信息（只更新非 None 字段）"""
-    pkg = get_package(db, package_id)
+def update_package(db: Session, user_id: int, package_id: int, **kwargs) -> Package | None:
+    """编辑本人包裹信息（只更新非 None 字段）"""
+    pkg = get_package(db, user_id, package_id)
     if not pkg:
         return None
     for key, value in kwargs.items():
+        if key in ("id", "user_id"):
+            continue  # 归属关系不允许通过编辑接口修改
         if value is not None and hasattr(pkg, key):
             setattr(pkg, key, value)
     db.commit()
@@ -363,9 +456,9 @@ def update_package(db: Session, package_id: int, **kwargs) -> Package | None:
     return pkg
 
 
-def delete_package(db: Session, package_id: int) -> bool:
-    """删除一条记录"""
-    pkg = get_package(db, package_id)
+def delete_package(db: Session, user_id: int, package_id: int) -> bool:
+    """删除本人一条记录"""
+    pkg = get_package(db, user_id, package_id)
     if pkg:
         db.delete(pkg)
         db.commit()
@@ -375,6 +468,7 @@ def delete_package(db: Session, package_id: int) -> bool:
 
 def save_qa_history(
     db: Session,
+    user_id: int,
     package_id: int,
     question: str,
     answer: dict,
@@ -386,6 +480,7 @@ def save_qa_history(
         return None
 
     row = QAHistory(
+        user_id=user_id,
         package_id=package_id,
         question=question,
         answer=answer.get("answer", ""),
@@ -399,11 +494,16 @@ def save_qa_history(
     return row
 
 
-def list_qa_history(db: Session, package_id: int, limit: int = 2) -> list[QAHistory]:
-    """按时间正序返回某份资料最近的 limit 轮问答，便于直接展示。"""
+def list_qa_history(
+    db: Session, user_id: int, package_id: int, limit: int = 2
+) -> list[QAHistory]:
+    """按时间正序返回本人某份资料最近的 limit 轮问答，便于直接展示。"""
     rows = (
         db.query(QAHistory)
-        .filter(QAHistory.package_id == package_id)
+        .filter(
+            QAHistory.user_id == user_id,
+            QAHistory.package_id == package_id,
+        )
         .order_by(QAHistory.id.desc())
         .limit(limit)
         .all()

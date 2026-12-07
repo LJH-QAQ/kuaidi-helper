@@ -63,7 +63,7 @@ class PackageSearchTests(unittest.TestCase):
             },
         ]
         with self.Session() as db:
-            db.add_all([Package(**row) for row in rows])
+            db.add_all([Package(user_id=1, **row) for row in rows])
             db.commit()
 
     def tearDown(self):
@@ -72,7 +72,7 @@ class PackageSearchTests(unittest.TestCase):
 
     def search(self, keyword="", station=""):
         with self.Session() as db:
-            return search_packages(db, keyword=keyword, station=station)
+            return search_packages(db, 1, keyword=keyword, station=station)
 
     def test_keyword_searches_business_fields_and_raw_text(self):
         cases = (
@@ -118,7 +118,7 @@ class PackageSearchTests(unittest.TestCase):
     def test_blank_conditions_return_nothing_and_do_not_modify_data(self):
         with self.Session() as db:
             before = db.query(Package).count()
-            self.assertEqual(search_packages(db, "  ", "\t"), [])
+            self.assertEqual(search_packages(db, 1, "  ", "\t"), [])
             self.assertEqual(db.query(Package).count(), before)
             self.assertEqual(db.query(Package).count(), 4)
 

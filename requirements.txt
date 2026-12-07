@@ -1,6 +1,8 @@
-sqlalchemy
-openai
+sqlalchemy>=2.0,<3
+openai>=1.0
 python-dotenv
-streamlit
+streamlit>=1.37
 openpyxl
 requests
+extra-streamlit-components>=0.1.71
+psycopg[binary]>=3.1

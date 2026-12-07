@@ -163,6 +163,7 @@ class DialogueRequestTests(unittest.TestCase):
         )
         with self.Session() as db:
             package = Package(
+                user_id=1,
                 tracking_number="SF001",
                 station="东华路12号菜鸟驿站",
                 recipient="李华",
@@ -218,6 +219,7 @@ class DialogueRequestTests(unittest.TestCase):
             _, result = qa.answer_from_document(
                 self.record_id,
                 "那什么时候取件？",
+                1,
                 history=history,
                 package_hint="6-3-A18",
             )
@@ -254,7 +256,7 @@ class DialogueRequestTests(unittest.TestCase):
             answers = []
             for hint in ("6-3-A18", "B-002"):
                 _, result = qa.answer_from_document(
-                    self.record_id, "那什么时候取件？", package_hint=hint
+                    self.record_id, "那什么时候取件？", 1, package_hint=hint
                 )
                 answers.append(result["answer"])
 
@@ -269,7 +271,7 @@ class DialogueRequestTests(unittest.TestCase):
         client.chat.completions.create.side_effect = self.reply(requests, "6-3-A18")
 
         with patch.object(qa, "_get_client_and_model", return_value=(client, "mock")):
-            qa.answer_from_document(self.record_id, "取件码是什么？")
+            qa.answer_from_document(self.record_id, "取件码是什么？", 1)
 
         self.assertEqual(set(requests[0]), {"raw_text", "question"})
 
@@ -294,7 +296,7 @@ class DialogueRequestTests(unittest.TestCase):
 
         with patch.object(qa, "_get_client_and_model", return_value=(client, "mock")):
             with self.assertRaisesRegex(qa.QAError, "不属于原文"):
-                qa.answer_from_document(self.record_id, "什么时候到？")
+                qa.answer_from_document(self.record_id, "什么时候到？", 1)
 
 
 class QAHistoryStoreTests(unittest.TestCase):
@@ -323,6 +325,7 @@ class QAHistoryStoreTests(unittest.TestCase):
             for index in range(3):
                 saved = save_qa_history(
                     db,
+                    1,
                     5,
                     f"问题{index}",
                     {
@@ -333,7 +336,7 @@ class QAHistoryStoreTests(unittest.TestCase):
                 )
                 self.assertIsNotNone(saved)
 
-            rows = list_qa_history(db, 5, limit=2)
+            rows = list_qa_history(db, 1, 5, limit=2)
 
             self.assertEqual([row.question for row in rows], ["问题1", "问题2"])
             self.assertEqual([row.answer for row in rows], ["答案1", "答案2"])
@@ -342,25 +345,27 @@ class QAHistoryStoreTests(unittest.TestCase):
         with self.Session() as db:
             saved = save_qa_history(
                 db,
+                1,
                 5,
                 "空证据",
                 {"answer": "无法从这份原文确认", "evidence": [], "uncertainty": ""},
             )
 
             self.assertIsNone(saved)
-            self.assertEqual(list_qa_history(db, 5), [])
+            self.assertEqual(list_qa_history(db, 1, 5), [])
 
     def test_history_is_scoped_to_package(self):
         with self.Session() as db:
             for package_id in (5, 6):
                 save_qa_history(
                     db,
+                    1,
                     package_id,
                     f"资料{package_id}",
                     {"answer": "3日内", "evidence": ["3日内"], "uncertainty": ""},
                 )
 
-            rows = list_qa_history(db, 5, limit=2)
+            rows = list_qa_history(db, 1, 5, limit=2)
 
             self.assertEqual([row.question for row in rows], ["资料5"])
 
