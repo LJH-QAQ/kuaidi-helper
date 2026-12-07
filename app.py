@@ -148,6 +148,8 @@ def apply_page_style() -> None:
             backdrop-filter: blur(8px);
         }
         .stButton > button[kind="primary"] { border-radius: 10px; }
+        [data-baseweb="tab-list"] button { color: #475569; }
+        [data-baseweb="tab-list"] button[aria-selected="true"] { color: #2563eb; }
         .cal-grid {
             display: grid;
             grid-template-columns: repeat(7, 1fr);
@@ -272,6 +274,7 @@ def render_auth_page() -> None:
     tab_login, tab_register = st.tabs(["登录", "注册"])
 
     with tab_login:
+        st.caption("没有账号？点上方「注册」页签；第一次使用不需要邀请码。")
         with st.form("login_form"):
             username = st.text_input("用户名")
             password = st.text_input("密码", type="password")
@@ -290,10 +293,18 @@ def render_auth_page() -> None:
                     sign_in(user)
 
     with tab_register:
+        st.caption(
+            "第一次使用不需要邀请码：第一个注册的账号自动成为管理员；"
+            "之后注册请填写管理员发放的邀请码。"
+        )
         if not auth.allowed_invite_codes():
-            st.caption("当前未配置邀请码：只有第一个注册的账号可以直接创建（管理员）。")
+            st.warning("当前未配置邀请码：只有第一个注册的账号可以直接创建（管理员）。")
         with st.form("register_form"):
-            invite = st.text_input("邀请码", help="首个账号可留空，之后由管理员发放")
+            invite = st.text_input(
+                "邀请码",
+                placeholder="首个账号留空；之后填管理员发的邀请码",
+                help="首个账号可留空，之后由管理员发放",
+            )
             new_username = st.text_input("用户名")
             new_password = st.text_input("密码", type="password")
             repeat_password = st.text_input("确认密码", type="password")
