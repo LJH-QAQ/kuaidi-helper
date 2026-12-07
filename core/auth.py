@@ -6,7 +6,6 @@ import base64
 import binascii
 import hashlib
 import hmac
-import os
 import secrets
 import time
 from datetime import datetime, timedelta
@@ -14,7 +13,7 @@ from datetime import datetime, timedelta
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from database import LoginAttempt, User
+from database import InviteCode, LoginAttempt, User
 
 HASH_ITERATIONS = 240_000
 TOKEN_TTL_SECONDS = 7 * 24 * 3600
@@ -51,10 +50,25 @@ def verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(digest.hex(), digest_hex)
 
 
-def allowed_invite_codes() -> list[str]:
-    """支持 INVITE_CODE 单个，或 INVITE_CODES 逗号分隔多个。"""
-    raw = os.environ.get("INVITE_CODES") or os.environ.get("INVITE_CODE") or ""
-    return [code.strip() for code in raw.split(",") if code.strip()]
+def generate_invite_code(db: Session, created_by: int | None = None) -> str:
+    """生成一个随机一次性邀请码，形如 K7F2-9QXM（去掉易混淆的 I/O/0/1）。"""
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    while True:
+        raw = "".join(secrets.choice(alphabet) for _ in range(8))
+        code = f"{raw[:4]}-{raw[4:]}"
+        if db.query(InviteCode).filter(InviteCode.code == code).first() is None:
+            break
+    db.add(InviteCode(code=code, created_by=created_by))
+    db.commit()
+    return code
+
+
+def list_invite_codes(db: Session, unused_only: bool = True) -> list[InviteCode]:
+    """管理员查看邀请码：默认只返回还没用过的，最新的在前。"""
+    query = db.query(InviteCode)
+    if unused_only:
+        query = query.filter(InviteCode.used_by.is_(None))
+    return query.order_by(InviteCode.id.desc()).limit(100).all()
 
 
 def username_problem(username: str) -> str | None:
@@ -81,8 +95,8 @@ def register_user(
     display_name: str = "",
     student_id: str = "",
 ) -> tuple[User | None, str | None]:
-    """注册账号：首个账号免邀请码并成为 admin；之后凭邀请码注册，
-    注册后直接可用。姓名、学号仅保留字段兼容旧数据，不再要求填写。"""
+    """注册账号：首个账号免邀请码并成为 admin；之后必须使用管理员生成的一次性
+    邀请码，每个码只能注册一个账号。姓名、学号仅保留字段兼容旧数据。"""
     username = username.strip()
     display_name = display_name.strip()
     student_id = student_id.strip()
@@ -91,12 +105,21 @@ def register_user(
         return None, problem
 
     is_first = db.query(User).count() == 0
+    invite_row = None
     if not is_first:
-        codes = allowed_invite_codes()
-        if not codes:
-            return None, "管理员还没有配置邀请码，暂不开放注册"
-        if invite_code.strip() not in codes:
+        code_text = invite_code.strip().upper()
+        if not code_text:
+            return None, "请输入邀请码"
+        invite_row = (
+            db.query(InviteCode)
+            .filter(InviteCode.code == code_text)
+            .with_for_update()
+            .first()
+        )
+        if invite_row is None:
             return None, "邀请码不正确"
+        if invite_row.used_by is not None:
+            return None, "这个邀请码已被使用"
 
     # 审核挡不住假学号，注册即视为正常账号；管理员仍可事后停用
     user = User(
@@ -109,6 +132,10 @@ def register_user(
     )
     db.add(user)
     try:
+        db.flush()
+        if invite_row is not None:
+            invite_row.used_by = user.id
+            invite_row.used_at = datetime.utcnow()
         db.commit()
     except IntegrityError:
         db.rollback()

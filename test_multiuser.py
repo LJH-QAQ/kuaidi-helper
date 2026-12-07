@@ -53,7 +53,7 @@ class DbTestCase(unittest.TestCase):
         )
         self.env = patch.dict(
             os.environ,
-            {"INVITE_CODE": "class-code", "AI_DAILY_LIMIT": "3"},
+            {"AI_DAILY_LIMIT": "3"},
         )
         self.env.start()
 
@@ -65,12 +65,17 @@ class DbTestCase(unittest.TestCase):
     def make_user(
         self, username="alice", password="pass1234", invite="", student_id=None
     ):
+        # invite 非空表示“这是一次需要邀请码的注册”，测试里自动生成一个可用邀请码
+        code = ""
+        if invite:
+            with self.Session() as db:
+                code = auth.generate_invite_code(db)
         with self.Session() as db:
             user, problem = auth.register_user(
                 db,
                 username,
                 password,
-                invite,
+                code,
                 display_name=f"{username}同学",
                 student_id=student_id or f"S-{username}",
             )
@@ -384,12 +389,15 @@ class AdminTests(DbTestCase):
             self.assertEqual(db.get(User, dup.id).status, "active")
             self.assertIsNotNone(auth.set_user_status(db, dup.id, "unknown"))
 
-    def test_registration_only_needs_username_and_password(self):
+    def test_registration_only_needs_a_valid_invite_code(self):
         self.make_user("boss", "admin123")
+        with self.Session() as db:
+            code = auth.generate_invite_code(db, created_by=1)
+
         with self.Session() as db:
             # 姓名、学号都不填也能注册
             user, problem = auth.register_user(
-                db, "carol", "carol1234", "class-code", "", ""
+                db, "carol", "carol1234", code, "", ""
             )
             self.assertIsNone(problem)
             self.assertIsNotNone(user)
@@ -397,12 +405,32 @@ class AdminTests(DbTestCase):
             self.assertEqual(user.student_id, "")
             self.assertEqual(user.status, "active")
 
-            # 邀请码仍然有效
+            # 同一个一次性邀请码不能再用
+            again, problem = auth.register_user(
+                db, "dave", "dave1234", code, "", ""
+            )
+            self.assertIsNone(again)
+            self.assertEqual(problem, "这个邀请码已被使用")
+
+            # 不存在的邀请码
             user, problem = auth.register_user(
-                db, "dave", "dave1234", "wrong-code", "", ""
+                db, "eve", "eve12345", "AAAA-BBBB", "", ""
             )
             self.assertIsNone(user)
             self.assertEqual(problem, "邀请码不正确")
+
+    def test_invite_codes_are_random_and_used_ones_hidden(self):
+        self.make_user("boss", "admin123")
+        with self.Session() as db:
+            first = auth.generate_invite_code(db)
+            second = auth.generate_invite_code(db)
+            self.assertNotEqual(first, second)
+            self.assertEqual(len(auth.list_invite_codes(db)), 2)
+            self.assertIsNone(
+                auth.register_user(db, "carol", "carol1234", first, "", "")[1]
+            )
+            remaining = auth.list_invite_codes(db)
+            self.assertEqual([row.code for row in remaining], [second])
 
 
 if __name__ == "__main__":

@@ -392,16 +392,14 @@ def render_auth_page() -> None:
 
     with tab_register:
         st.caption(
-            "第一次使用不需要邀请码：第一个注册的账号自动成为管理员。"
-            "其他同学凭班级邀请码注册，注册后即可直接使用。"
+            "第一个注册的账号自动成为管理员，不需要邀请码；"
+            "其他同学请向管理员索取一次性邀请码，每个邀请码只能注册一个账号。"
         )
-        if not auth.allowed_invite_codes():
-            st.warning("当前未配置邀请码：只有第一个注册的账号可以直接创建（管理员）。")
         with st.form("register_form"):
             invite = st.text_input(
                 "邀请码",
-                placeholder="管理员提供的邀请码",
-                help="请填写管理员提供的邀请码",
+                placeholder="管理员提供的一次性邀请码",
+                help="每个邀请码只能注册一个账号，用完即失效",
             )
             new_username = st.text_input("用户名")
             new_password = st.text_input("密码", type="password")
@@ -1936,6 +1934,32 @@ if is_admin:
         col_users.metric("用户数", overview["users"])
         col_packages.metric("包裹总数", overview["packages"])
         col_qa.metric("问答记录", overview["qa"])
+
+        st.markdown("**一次性邀请码**")
+        st.caption("每个邀请码只能注册一个账号，用完自动失效；只发给需要使用的同学。")
+        if st.button("生成新邀请码", key="gen_invite_code", type="primary"):
+            with get_db() as db:
+                new_code = auth.generate_invite_code(db, current_user.id)
+            st.session_state["new_invite_code"] = new_code
+            st.rerun()
+        new_code = st.session_state.pop("new_invite_code", None)
+        if new_code:
+            st.success("已生成新的邀请码，请复制发给同学：")
+            st.code(new_code, language=None)
+        with get_db() as db:
+            invite_rows = auth.list_invite_codes(db)
+        if invite_rows:
+            st.dataframe(
+                [
+                    {"邀请码": row.code, "生成时间": format_local(row.created_at)}
+                    for row in invite_rows
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+            st.caption(f"当前还有 {len(invite_rows)} 个未使用邀请码。")
+        else:
+            st.caption("当前没有未使用的邀请码，点击上方按钮生成。")
 
         if pending_users:
             st.markdown("**历史待审核账号**")
