@@ -56,6 +56,9 @@ try:
         list_deleted_packages,
         restore_package,
         VersionConflictError,
+        package_status_counts,
+        list_calendar_records,
+        list_qa_candidates,
     )
     from schemas import (
         ParsedPackage,
@@ -72,7 +75,7 @@ try:
     )
     from core.models import ResultFormatError, validate_result
     from core import auth, dialogue, quota
-    from core.qa import QAError, answer_from_document
+    from core.qa import QAError, answer_from_document, get_job as qa_get_job
     from core.quota import QuotaExceeded
 except SystemExit as e:
     st.error(f"配置缺失：{e}")
@@ -538,7 +541,10 @@ def run_dialogue_action(action: dict, qa_by_id: dict) -> None:
 
     if pending == dialogue.PENDING_PACKAGE:
         record = qa_by_id.get(ss.get(dialogue.RECORD_KEY))
-        raw_text = record.raw_text if record is not None else ""
+        raw_text = ""
+        if record is not None:
+            document = qa_get_job(record.id, uid())
+            raw_text = document["raw_text"] if document else ""
         if dialogue.submit_package_clue(ss, question, raw_text):
             dialogue.set_notice(ss, f"已记下当前包裹线索：{dialogue.package_hint(ss)}")
         else:
@@ -771,16 +777,18 @@ if pending_flash:
 # ── 读取数据并展示统计（两个视图共用同一份数据） ──
 try:
     with get_db() as db:
-        all_packages = list_packages(db, uid())  # 本人记录：待取件 + 已取件
-        pending = [p for p in all_packages if p.status == STATUS_PENDING]
-        completed = [p for p in all_packages if p.status == STATUS_COMPLETED]
+        counts = package_status_counts(db, uid())
+        pending = list_packages(db, uid(), status=STATUS_PENDING)
+        calendar_records = list_calendar_records(db, uid())
+        qa_packages = list_qa_candidates(db, uid())
 except Exception as e:
     # 读取失败必须明说，不能伪装成“暂无记录”（T05 保存第 7 条）
     st.error(f"读取失败：{e}")
     st.stop()
 
 st.markdown(
-    f"**待取件 {len(pending)} 件 · 已取件 {len(completed)} 件 · 共 {len(all_packages)} 件**"
+    f"**待取件 {counts['pending']} 件 · 已取件 {counts['completed']} 件"
+    f" · 共 {counts['total']} 件**"
 )
 
 
@@ -1039,10 +1047,6 @@ with tab_pickup:
         "在上方候选里点「用这份资料提问」；回答会附上原文引文，方便核对。"
         "范围切换、连续追问和开启新话题收在「更多对话设置」里。"
     )
-    qa_packages = [
-        p for p in all_packages
-        if isinstance(p.raw_text, str) and p.raw_text.strip()
-    ]
 
     if not qa_packages:
         st.session_state.pop(dialogue.RECORD_KEY, None)
@@ -1236,8 +1240,8 @@ with tab_calendar:
     st.subheader("📅 日历与统计")
     st.caption("按年和月查看入库、取件数量；红色格子表示有包裹入库超过 24 小时仍未取。")
 
-    arrival_map, pickup_map = calendar_counts(all_packages)
-    timeline = [(pkg, arrival_at(pkg), pickup_at(pkg)) for pkg in all_packages]
+    arrival_map, pickup_map = calendar_counts(calendar_records)
+    timeline = [(pkg, arrival_at(pkg), pickup_at(pkg)) for pkg in calendar_records]
 
     record_dates = list(arrival_map) + list(pickup_map)
     years = sorted({value.year for value in record_dates} | {local_now().year})

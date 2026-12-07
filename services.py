@@ -367,6 +367,55 @@ def count_packages(db: Session, user_id: int, status: str | None = None) -> int:
     return query.count()
 
 
+def package_status_counts(db: Session, user_id: int) -> dict[str, int]:
+    """顶部统计用：一次分组查询得到待取件、已取件和总数。"""
+    rows = (
+        db.query(Package.status, func.count(Package.id))
+        .filter(Package.user_id == user_id, Package.deleted_at.is_(None))
+        .group_by(Package.status)
+        .all()
+    )
+    counts = dict(rows)
+    return {
+        "pending": counts.get(STATUS_PENDING, 0),
+        "completed": counts.get(STATUS_COMPLETED, 0),
+        "total": sum(counts.values()),
+    }
+
+
+def list_calendar_records(db: Session, user_id: int) -> list:
+    """日历用轻量投影：只取渲染需要的列，不加载 raw_text 等大字段。"""
+    return (
+        db.query(
+            Package.id,
+            Package.station,
+            Package.pickup_code,
+            Package.status,
+            Package.arrival_time,
+            Package.created_at,
+            Package.completed_at,
+        )
+        .filter(Package.user_id == user_id, Package.deleted_at.is_(None))
+        .order_by(Package.id)
+        .all()
+    )
+
+
+def list_qa_candidates(db: Session, user_id: int) -> list:
+    """问答候选：只取展示所需字段，且原文不能为空。"""
+    return (
+        db.query(Package.id, Package.station, Package.pickup_code)
+        .filter(
+            Package.user_id == user_id,
+            Package.deleted_at.is_(None),
+            Package.raw_text.is_not(None),
+            func.trim(Package.raw_text) != "",
+        )
+        .order_by(Package.created_at.desc(), Package.id.desc())
+        .all()
+    )
+
+
 EXPORT_HEADERS = (
     "编号",
     "快递编号",

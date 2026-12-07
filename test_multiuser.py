@@ -24,8 +24,11 @@ from services import (
     export_all_packages,
     get_package,
     list_deleted_packages,
+    list_calendar_records,
     list_packages,
+    list_qa_candidates,
     list_users_with_stats,
+    package_status_counts,
     restore_package,
     search_packages,
     update_package,
@@ -66,9 +69,23 @@ class DbTestCase(unittest.TestCase):
             self.assertIsNotNone(user)
             return user
 
-    def make_package(self, user_id, tracking_number="SF1", station="驿站A", pickup_code="A1"):
+    def make_package(
+        self,
+        user_id,
+        tracking_number="SF1",
+        station="驿站A",
+        pickup_code="A1",
+        raw_text=None,
+    ):
         with self.Session() as db:
-            return create_package(db, user_id, tracking_number, station, pickup_code)
+            return create_package(
+                db,
+                user_id,
+                tracking_number,
+                station,
+                pickup_code,
+                raw_text=raw_text,
+            )
 
 
 class IsolationTests(DbTestCase):
@@ -255,6 +272,42 @@ class SoftDeleteAndVersionTests(DbTestCase):
                     expected_version=stale_version,
                     station="覆盖",
                 )
+
+
+class ProjectionQueryTests(DbTestCase):
+    def test_counts_calendar_and_qa_candidates_are_lightweight(self):
+        alice = self.make_user("alice")
+        keep = self.make_package(
+            alice.id, "SF001", "驿站A", "A-1", raw_text="凭取件码领取"
+        )
+        self.make_package(alice.id, "SF002", "驿站B", "B-2", raw_text="   ")
+        done = self.make_package(
+            alice.id, "SF003", "驿站C", "C-3", raw_text="已完成"
+        )
+        removed = self.make_package(
+            alice.id, "SF004", "驿站D", "D-4", raw_text="已删除"
+        )
+
+        with self.Session() as db:
+            complete_package(db, alice.id, done.id)
+            delete_package(db, alice.id, removed.id)
+
+        with self.Session() as db:
+            self.assertEqual(
+                package_status_counts(db, alice.id),
+                {"pending": 2, "completed": 1, "total": 3},
+            )
+
+            calendar_rows = list_calendar_records(db, alice.id)
+            self.assertEqual(len(calendar_rows), 3)
+            self.assertFalse(hasattr(calendar_rows[0], "raw_text"))
+            self.assertEqual(
+                sorted(row.station for row in calendar_rows),
+                ["驿站A", "驿站B", "驿站C"],
+            )
+
+            qa_rows = list_qa_candidates(db, alice.id)
+            self.assertEqual([row.id for row in qa_rows], [done.id, keep.id])
 
 
 class AdminTests(DbTestCase):
