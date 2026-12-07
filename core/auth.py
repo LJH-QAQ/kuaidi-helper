@@ -82,17 +82,13 @@ def register_user(
     student_id: str = "",
 ) -> tuple[User | None, str | None]:
     """注册账号：首个账号免邀请码并成为 admin；之后凭邀请码注册，
-    姓名和学号仅作登记，账号注册后直接可用。"""
+    学号仅作登记，账号注册后直接可用。"""
     username = username.strip()
     display_name = display_name.strip()
     student_id = student_id.strip()
     problem = username_problem(username) or password_problem(password)
     if problem:
         return None, problem
-    if not display_name:
-        return None, "请填写真实姓名"
-    if len(display_name) > 32:
-        return None, "姓名不能超过 32 个字符"
     if not student_id:
         return None, "请填写学号"
     if len(student_id) > 32:

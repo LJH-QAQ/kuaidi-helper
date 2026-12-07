@@ -403,7 +403,6 @@ def render_auth_page() -> None:
                 placeholder="首个账号留空；之后填管理员发的邀请码",
                 help="首个账号可留空，之后由管理员发放",
             )
-            display_name = st.text_input("真实姓名", help="用于管理员核对，避免一人注册多个账号")
             student_id = st.text_input("学号", help="用于管理员核对")
             new_username = st.text_input("用户名")
             new_password = st.text_input("密码", type="password")
@@ -421,7 +420,7 @@ def render_auth_page() -> None:
                         new_username,
                         new_password,
                         invite,
-                        display_name,
+                        "",
                         student_id,
                     )
                 if problem:
