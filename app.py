@@ -286,11 +286,23 @@ def render_auth_page() -> None:
                 st.error("请填写用户名和密码")
             else:
                 with get_db() as db:
-                    user = auth.authenticate(db, username, password)
-                if user is None:
-                    st.error("用户名或密码错误")
+                    locked = auth.login_lock_seconds(db, username)
+                if locked > 0:
+                    minutes = max(1, (locked + 59) // 60)
+                    st.error(
+                        f"尝试次数过多，账号已临时锁定，请在 {minutes} 分钟后再试。"
+                    )
                 else:
-                    sign_in(user)
+                    with get_db() as db:
+                        user = auth.authenticate(db, username, password)
+                        if user is None:
+                            auth.register_login_failure(db, username)
+                        else:
+                            auth.clear_login_failures(db, username)
+                    if user is None:
+                        st.error("用户名或密码错误")
+                    else:
+                        sign_in(user)
 
     with tab_register:
         st.caption(

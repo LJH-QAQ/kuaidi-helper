@@ -71,6 +71,17 @@ class User(Base):
     last_login_at = Column(DateTime, nullable=True, comment="最近登录时间")
 
 
+class LoginAttempt(Base):
+    """登录失败计数：同一用户名短时间连续失败则临时锁定。"""
+    __tablename__ = "login_attempts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String(64), unique=True, nullable=False, index=True)
+    failed_count = Column(Integer, nullable=False, default=0, comment="窗口内失败次数")
+    first_failed_at = Column(DateTime, nullable=True, comment="本轮第一次失败时间")
+    locked_until = Column(DateTime, nullable=True, comment="锁定截止时间（UTC）")
+
+
 class AIUsage(Base):
     """每用户每日 AI 调用计数：user_id + day 唯一，用于限额。"""
     __tablename__ = "ai_usage"

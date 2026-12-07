@@ -9,15 +9,20 @@ import hmac
 import os
 import secrets
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from database import User
+from database import LoginAttempt, User
 
 HASH_ITERATIONS = 240_000
 TOKEN_TTL_SECONDS = 7 * 24 * 3600
+
+# 登录防爆破：15 分钟内连续失败 5 次，锁定 5 分钟
+MAX_LOGIN_FAILURES = 5
+LOGIN_FAILURE_WINDOW = timedelta(minutes=15)
+LOGIN_LOCK_DURATION = timedelta(minutes=5)
 
 
 def hash_password(password: str) -> str:
@@ -111,6 +116,65 @@ def authenticate(db: Session, username: str, password: str) -> User | None:
     user.last_login_at = datetime.utcnow()
     db.commit()
     return user
+
+
+def login_lock_seconds(db: Session, username: str) -> int:
+    """返回该用户名剩余的锁定秒数；没有锁定时返回 0。"""
+    row = (
+        db.query(LoginAttempt)
+        .filter(LoginAttempt.username == username.strip())
+        .first()
+    )
+    if row is None or row.locked_until is None:
+        return 0
+    remaining = (row.locked_until - datetime.utcnow()).total_seconds()
+    return max(int(remaining), 0)
+
+
+def register_login_failure(db: Session, username: str) -> None:
+    """记录一次失败；15 分钟内累计 5 次就锁定 5 分钟。"""
+    username = username.strip()
+    now = datetime.utcnow()
+    row = (
+        db.query(LoginAttempt)
+        .filter(LoginAttempt.username == username)
+        .first()
+    )
+    if row is None:
+        row = LoginAttempt(username=username, failed_count=0)
+        db.add(row)
+        try:
+            db.commit()
+        except IntegrityError:
+            # 并发下另一个请求已插入，取回那一行继续累计
+            db.rollback()
+            row = (
+                db.query(LoginAttempt)
+                .filter(LoginAttempt.username == username)
+                .first()
+            )
+            if row is None:
+                return
+
+    if row.first_failed_at is None or now - row.first_failed_at > LOGIN_FAILURE_WINDOW:
+        row.failed_count = 0
+        row.first_failed_at = now
+    row.failed_count += 1
+    if row.failed_count >= MAX_LOGIN_FAILURES:
+        row.locked_until = now + LOGIN_LOCK_DURATION
+        row.failed_count = 0
+        row.first_failed_at = None
+    db.commit()
+
+
+def clear_login_failures(db: Session, username: str) -> None:
+    """登录成功后清掉失败记录，避免影响下次。"""
+    (
+        db.query(LoginAttempt)
+        .filter(LoginAttempt.username == username.strip())
+        .delete(synchronize_session=False)
+    )
+    db.commit()
 
 
 def change_password(
