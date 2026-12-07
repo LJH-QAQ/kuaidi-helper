@@ -424,19 +424,13 @@ class AdminTests(DbTestCase):
         with self.Session() as db:
             first = auth.generate_invite_code(db)
             second = auth.generate_invite_code(db)
-            batch = auth.generate_invite_codes(db, 3)
             self.assertNotEqual(first, second)
-            self.assertEqual(len(batch), 3)
-            self.assertEqual(len(set(batch)), 3)
-            self.assertEqual(len(auth.list_invite_codes(db)), 5)
+            self.assertEqual(len(auth.list_invite_codes(db)), 2)
             self.assertIsNone(
                 auth.register_user(db, "carol", "carol1234", first, "", "")[1]
             )
             remaining = auth.list_invite_codes(db)
-            remaining_codes = [row.code for row in remaining]
-            self.assertEqual(len(remaining_codes), 4)
-            self.assertNotIn(first, remaining_codes)
-            self.assertIn(second, remaining_codes)
+            self.assertEqual([row.code for row in remaining], [second])
 
 
 if __name__ == "__main__":

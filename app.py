@@ -1936,33 +1936,28 @@ if is_admin:
         col_qa.metric("问答记录", overview["qa"])
 
         st.markdown("**一次性邀请码**")
-        st.caption(
-            "每个邀请码只能注册一个账号，用完自动失效。"
-            "可一次批量生成，整段复制发到班级群，就不用每次登录再单独生成。"
-        )
-        col_count, col_generate = st.columns([1, 2])
-        gen_count = col_count.number_input(
-            "生成数量", min_value=1, max_value=50, value=10, step=1
-        )
-        if col_generate.button(
-            "批量生成邀请码", key="gen_invite_code", type="primary", use_container_width=True
-        ):
+        st.caption("每个邀请码只能注册一个账号，用完自动失效；只发给需要使用的同学。")
+        if st.button("生成新邀请码", key="gen_invite_code", type="primary"):
             with get_db() as db:
-                new_codes = auth.generate_invite_codes(
-                    db, int(gen_count), current_user.id
-                )
-            st.session_state["new_invite_codes"] = new_codes
+                new_code = auth.generate_invite_code(db, current_user.id)
+            st.session_state["new_invite_code"] = new_code
             st.rerun()
-        new_codes = st.session_state.pop("new_invite_codes", None)
-        if new_codes:
-            st.success(f"已生成 {len(new_codes)} 个邀请码，点代码块右上角复制：")
-            st.code("\n".join(new_codes), language=None)
+        new_code = st.session_state.pop("new_invite_code", None)
+        if new_code:
+            st.success("已生成新的邀请码，请复制发给同学：")
+            st.code(new_code, language=None)
         with get_db() as db:
             invite_rows = auth.list_invite_codes(db)
         if invite_rows:
-            st.markdown(f"**未使用的邀请码（{len(invite_rows)} 个）**")
-            st.code("\n".join(row.code for row in invite_rows), language=None)
-            st.caption("一人一个，好友注册时填入其中一个即可。")
+            st.dataframe(
+                [
+                    {"邀请码": row.code, "生成时间": format_local(row.created_at)}
+                    for row in invite_rows
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+            st.caption(f"当前还有 {len(invite_rows)} 个未使用邀请码。")
         else:
             st.caption("当前没有未使用的邀请码，点击上方按钮生成。")
 

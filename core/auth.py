@@ -50,31 +50,17 @@ def verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(digest.hex(), digest_hex)
 
 
-def generate_invite_codes(
-    db: Session, count: int = 1, created_by: int | None = None
-) -> list[str]:
-    """一次生成多个随机一次性邀请码，形如 K7F2-9QXM（去掉易混淆的 I/O/0/1）。"""
+def generate_invite_code(db: Session, created_by: int | None = None) -> str:
+    """生成一个随机一次性邀请码，形如 K7F2-9QXM（去掉易混淆的 I/O/0/1）。"""
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    count = max(1, min(count, 50))
-    codes: list[str] = []
-    while len(codes) < count:
+    while True:
         raw = "".join(secrets.choice(alphabet) for _ in range(8))
         code = f"{raw[:4]}-{raw[4:]}"
-        exists = (
-            code in codes
-            or db.query(InviteCode).filter(InviteCode.code == code).first() is not None
-        )
-        if exists:
-            continue
-        codes.append(code)
-        db.add(InviteCode(code=code, created_by=created_by))
+        if db.query(InviteCode).filter(InviteCode.code == code).first() is None:
+            break
+    db.add(InviteCode(code=code, created_by=created_by))
     db.commit()
-    return codes
-
-
-def generate_invite_code(db: Session, created_by: int | None = None) -> str:
-    """生成一个邀请码（单个场景的快捷方式）。"""
-    return generate_invite_codes(db, 1, created_by)[0]
+    return code
 
 
 def list_invite_codes(db: Session, unused_only: bool = True) -> list[InviteCode]:
