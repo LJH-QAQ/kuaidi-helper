@@ -78,12 +78,24 @@ def register_user(
     username: str,
     password: str,
     invite_code: str = "",
+    display_name: str = "",
+    student_id: str = "",
 ) -> tuple[User | None, str | None]:
-    """注册账号：首个账号免邀请码并成为 admin，之后必须凭邀请码。"""
+    """注册账号：首个账号免邀请码并成为 admin，之后必须凭邀请码且等待审核。"""
     username = username.strip()
+    display_name = display_name.strip()
+    student_id = student_id.strip()
     problem = username_problem(username) or password_problem(password)
     if problem:
         return None, problem
+    if not display_name:
+        return None, "请填写真实姓名"
+    if len(display_name) > 32:
+        return None, "姓名不能超过 32 个字符"
+    if not student_id:
+        return None, "请填写学号"
+    if len(student_id) > 32:
+        return None, "学号不能超过 32 个字符"
 
     is_first = db.query(User).count() == 0
     if not is_first:
@@ -96,7 +108,10 @@ def register_user(
     user = User(
         username=username,
         password_hash=hash_password(password),
+        display_name=display_name,
+        student_id=student_id,
         role="admin" if is_first else "user",
+        status="active" if is_first else "pending",
     )
     db.add(user)
     try:
@@ -109,13 +124,31 @@ def register_user(
 
 
 def authenticate(db: Session, username: str, password: str) -> User | None:
-    """校验用户名密码；成功时更新最近登录时间。"""
+    """校验用户名密码；只有正常状态才更新最近登录时间。"""
     user = db.query(User).filter(User.username == username.strip()).first()
     if user is None or not verify_password(password, user.password_hash):
         return None
-    user.last_login_at = datetime.utcnow()
-    db.commit()
+    if user.status == "active":
+        user.last_login_at = datetime.utcnow()
+        db.commit()
     return user
+
+
+def set_user_status(db: Session, user_id: int, status: str) -> str | None:
+    """管理员审核/停用账号：pending → active / rejected，active ↔ disabled。"""
+    if status not in {"pending", "active", "disabled", "rejected"}:
+        return "不支持的状态"
+    user = db.get(User, user_id)
+    if user is None:
+        return "用户不存在"
+    user.status = status
+    db.commit()
+    return None
+
+
+def pending_count(db: Session) -> int:
+    """待管理员审核的注册申请数量。"""
+    return db.query(User).filter(User.status == "pending").count()
 
 
 def login_lock_seconds(db: Session, username: str) -> int:

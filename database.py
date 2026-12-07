@@ -62,13 +62,26 @@ Base = declarative_base()
 
 
 class User(Base):
-    """试用账号：用户名唯一，密码只存哈希"""
+    """试用账号：注册需姓名/学号，未审核前不能登录"""
     __tablename__ = "users"
 
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String(64), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False, comment="PBKDF2 哈希，不存明文")
+    display_name = Column(
+        String(64), nullable=False, default="", server_default="", comment="真实姓名"
+    )
+    student_id = Column(
+        String(32), nullable=False, default="", server_default="", comment="学号"
+    )
     role = Column(String(16), nullable=False, default="user", comment="user / admin")
+    status = Column(
+        String(16),
+        nullable=False,
+        default="active",
+        server_default="active",
+        comment="pending / active / disabled / rejected",
+    )
     created_at = Column(DateTime, default=datetime.utcnow, comment="注册时间")
     last_login_at = Column(DateTime, nullable=True, comment="最近登录时间")
 
@@ -158,7 +171,34 @@ def _ensure_package_columns() -> None:
             conn.execute(text(statement))
 
 
+def _ensure_user_columns() -> None:
+    """给已存在的 users 表补姓名、学号、状态列；老账号默认正常可用。"""
+    inspector = inspect(engine)
+    if "users" not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns("users")}
+    statements = []
+    if "display_name" not in columns:
+        statements.append(
+            "ALTER TABLE users ADD COLUMN display_name VARCHAR(64) NOT NULL DEFAULT ''"
+        )
+    if "student_id" not in columns:
+        statements.append(
+            "ALTER TABLE users ADD COLUMN student_id VARCHAR(32) NOT NULL DEFAULT ''"
+        )
+    if "status" not in columns:
+        statements.append(
+            "ALTER TABLE users ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT 'active'"
+        )
+    if not statements:
+        return
+    with engine.begin() as conn:
+        for statement in statements:
+            conn.execute(text(statement))
+
+
 def init_db():
     """建表，并补齐老表缺少的列（首次运行或模型变更时调用）"""
     Base.metadata.create_all(bind=engine)
     _ensure_package_columns()
+    _ensure_user_columns()

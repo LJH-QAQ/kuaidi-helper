@@ -217,6 +217,13 @@ STATUS_LABELS = {
     STATUS_COMPLETED: "已取件",
 }
 
+ACCOUNT_STATUS_LABELS = {
+    "pending": "待审核",
+    "active": "正常",
+    "disabled": "已停用",
+    "rejected": "已拒绝",
+}
+
 
 def get_db():
     """每次脚本执行新建一个 Session，用完自动关闭。"""
@@ -320,17 +327,23 @@ def render_auth_page() -> None:
                         user = auth.authenticate(db, username, password)
                         if user is None:
                             auth.register_login_failure(db, username)
-                        else:
-                            auth.clear_login_failures(db, username)
                     if user is None:
                         st.error("用户名或密码错误")
+                    elif user.status == "pending":
+                        st.warning("账号正在等待管理员审核，审核通过后即可登录。")
+                    elif user.status == "rejected":
+                        st.error("注册申请未通过，请联系管理员。")
+                    elif user.status == "disabled":
+                        st.error("账号已停用，请联系管理员。")
                     else:
+                        with get_db() as db:
+                            auth.clear_login_failures(db, username)
                         sign_in(user)
 
     with tab_register:
         st.caption(
             "第一次使用不需要邀请码：第一个注册的账号自动成为管理员；"
-            "之后注册请填写管理员发放的邀请码。"
+            "之后注册请填写邀请码，并等待管理员审核通过后才能登录。"
         )
         if not auth.allowed_invite_codes():
             st.warning("当前未配置邀请码：只有第一个注册的账号可以直接创建（管理员）。")
@@ -340,11 +353,13 @@ def render_auth_page() -> None:
                 placeholder="首个账号留空；之后填管理员发的邀请码",
                 help="首个账号可留空，之后由管理员发放",
             )
+            display_name = st.text_input("真实姓名", help="用于管理员核对，避免一人注册多个账号")
+            student_id = st.text_input("学号", help="用于管理员核对")
             new_username = st.text_input("用户名")
             new_password = st.text_input("密码", type="password")
             repeat_password = st.text_input("确认密码", type="password")
             submitted = st.form_submit_button(
-                "注册并登录", type="primary", use_container_width=True
+                "注册", type="primary", use_container_width=True
             )
         if submitted:
             if new_password != repeat_password:
@@ -352,10 +367,19 @@ def render_auth_page() -> None:
             else:
                 with get_db() as db:
                     user, problem = auth.register_user(
-                        db, new_username, new_password, invite
+                        db,
+                        new_username,
+                        new_password,
+                        invite,
+                        display_name,
+                        student_id,
                     )
                 if problem:
                     st.error(problem)
+                elif user.status == "pending":
+                    st.success(
+                        "注册成功！账号需要管理员审核通过后才能登录，请等待通知。"
+                    )
                 else:
                     sign_in(user)
 
@@ -374,6 +398,7 @@ def uid() -> int:
 with st.sidebar:
     st.caption("当前账号")
     st.markdown(f"**{current_user.username}**")
+    st.caption("管理员" if current_user.role == "admin" else "普通用户")
     st.caption(
         "数据存储：" + ("云端 Postgres" if IS_POSTGRES else "本地 SQLite（重启/换机不保留）")
     )
@@ -1856,12 +1881,35 @@ if is_admin:
             overview = admin_overview(db)
             user_rows = list_users_with_stats(db)
             deleted_rows = list_deleted_packages(db)
+        pending_users = [(user, count) for user, count in user_rows if user.status == "pending"]
         usernames = {user.id: user.username for user, _ in user_rows}
 
-        col_users, col_packages, col_qa = st.columns(3)
+        col_users, col_pending, col_packages, col_qa = st.columns(4)
         col_users.metric("用户数", overview["users"])
+        col_pending.metric("待审核", len(pending_users))
         col_packages.metric("包裹总数", overview["packages"])
         col_qa.metric("问答记录", overview["qa"])
+
+        st.markdown("**待审核注册**")
+        if not pending_users:
+            st.caption("暂无待审核的注册申请。")
+        else:
+            for user, _ in pending_users:
+                info_col, ok_col, no_col = st.columns([4, 1, 1])
+                info_col.markdown(
+                    f"**{user.display_name or '未填姓名'}** · 学号 {user.student_id or '未填'}"
+                    f" · 用户名 `{user.username}` · {format_local(user.created_at)}"
+                )
+                if ok_col.button("通过", key=f"approve_{user.id}", type="primary"):
+                    with get_db() as db:
+                        auth.set_user_status(db, user.id, "active")
+                    flash("success", f"已通过 {user.username} 的注册申请")
+                    st.rerun()
+                if no_col.button("拒绝", key=f"reject_{user.id}"):
+                    with get_db() as db:
+                        auth.set_user_status(db, user.id, "rejected")
+                    flash("info", f"已拒绝 {user.username} 的注册申请")
+                    st.rerun()
 
         st.markdown("**用户列表**")
         st.dataframe(
@@ -1869,7 +1917,10 @@ if is_admin:
                 {
                     "ID": user.id,
                     "用户名": user.username,
+                    "姓名": user.display_name or "-",
+                    "学号": user.student_id or "-",
                     "角色": "管理员" if user.role == "admin" else "普通用户",
+                    "状态": ACCOUNT_STATUS_LABELS.get(user.status, user.status),
                     "包裹数": package_count,
                     "注册时间": format_local(user.created_at),
                     "最近登录": format_local(user.last_login_at),
@@ -1879,6 +1930,31 @@ if is_admin:
             width="stretch",
             hide_index=True,
         )
+
+        st.markdown("**停用 / 启用账号**")
+        status_options = {
+            f"#{user.id} · {user.username}"
+            f" · {ACCOUNT_STATUS_LABELS.get(user.status, user.status)}": user.id
+            for user, _ in user_rows
+        }
+        with st.form("admin_user_status"):
+            status_target = st.selectbox("选择用户", list(status_options))
+            col_disable, col_enable = st.columns(2)
+            disable_submit = col_disable.form_submit_button("停用")
+            enable_submit = col_enable.form_submit_button("启用")
+        if disable_submit or enable_submit:
+            target_id = status_options[status_target]
+            if target_id == current_user.id:
+                st.error("不能停用自己的账号")
+            else:
+                new_status = "disabled" if disable_submit else "active"
+                with get_db() as db:
+                    problem = auth.set_user_status(db, target_id, new_status)
+                if problem:
+                    st.error(problem)
+                else:
+                    flash("success", "账号状态已更新")
+                    st.rerun()
 
         st.markdown("**重置用户密码**")
         user_options = {
