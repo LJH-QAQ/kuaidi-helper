@@ -3,5 +3,6 @@ openai>=1.0
 python-dotenv
 streamlit>=1.37
 openpyxl
+pillow-heif>=0.16
 extra-streamlit-components>=0.1.71
 psycopg[binary]>=3.1

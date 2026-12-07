@@ -15,12 +15,22 @@ import logging
 import os
 import secrets
 from datetime import date
+from io import BytesIO
 
 import streamlit as st
+from PIL import Image, ImageOps
 
 st.set_page_config(page_title="快递取件助手", page_icon="📦", layout="centered")
 
 logger = logging.getLogger(__name__)
+
+# iPhone 默认拍 HEIC，Pillow 原生不支持；装上这个插件后才能读取并转成 JPEG 再送模型。
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+except Exception:  # 未安装或平台不支持时忽略，仍可上传 PNG/JPG
+    pass
 
 # services.py 在 import 阶段会校验 .env 并创建 AI 客户端，缺配置会抛 SystemExit。
 # 在 Streamlit 里必须接住，否则服务进程会直接退出。
@@ -191,6 +201,25 @@ def apply_page_style() -> None:
         .cal-day { font-weight: 600; font-size: .82rem; color: #0f172a; }
         .cal-line { margin-top: 2px; font-size: .72rem; color: #2563eb; }
         .cal-stale { margin-top: 2px; font-size: .72rem; color: #dc2626; }
+        @media (max-width: 640px) {
+            .block-container {
+                padding-left: .7rem;
+                padding-right: .7rem;
+                padding-top: .9rem;
+            }
+            .hero { padding: 16px 18px; border-radius: 16px; }
+            .hero h2 { font-size: 1.25rem; }
+            .hero::after { font-size: 44px; right: 14px; }
+            [data-testid="stHorizontalBlock"] { flex-wrap: wrap; }
+            [data-testid="stHorizontalBlock"] > div {
+                min-width: 100% !important;
+                flex: 1 1 100% !important;
+            }
+            .cal-cell { min-height: 46px; padding: 4px 5px; border-radius: 8px; }
+            .cal-day { font-size: .74rem; }
+            .cal-line, .cal-stale { font-size: .64rem; }
+            .cal-head { font-size: .68rem; }
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -206,8 +235,29 @@ SOURCE_LABELS = {
     "excel": "Excel 批量导入",
 }
 
-# 图片整张转 base64 发给视觉模型，超过这个大小直接拒绝，避免请求过大和费用失控
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
+# 手机原图动辄十几 MB（尤其是 iPhone HEIC），先本地压缩再送模型，避免请求过大和费用失控
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_IMAGE_EDGE = 1600
+
+
+def prepare_image(raw: bytes) -> bytes | None:
+    """把上传的图片转成适合视觉模型的 JPEG：纠正方向、限制边长、压缩体积。
+
+    支持 iPhone 的 HEIC/HEIF（依赖 pillow-heif 插件）。
+    处理失败（文件损坏、格式不支持）返回 None，由调用方提示重试。
+    """
+    try:
+        with Image.open(BytesIO(raw)) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            img.thumbnail((MAX_IMAGE_EDGE, MAX_IMAGE_EDGE))
+            buffer = BytesIO()
+            img.save(buffer, format="JPEG", quality=85, optimize=True)
+        return buffer.getvalue()
+    except Exception:
+        return None
+
 
 # 历史资料每页条数
 HISTORY_PAGE_SIZE = 20
@@ -1469,8 +1519,9 @@ with tab_manage:
         if input_mode == "📸 图片识别":
             uploaded = st.file_uploader(
                 "上传取件截图",
-                type=["png", "jpg", "jpeg", "gif", "webp"],
+                type=["png", "jpg", "jpeg", "gif", "webp", "heic", "heif"],
                 key="image_uploader",
+                help="支持手机相册截图；iPhone 的 HEIC 原图也可以直接上传。",
             )
             image_submit = st.button("识别预览", type="primary", key="image_submit")
 
@@ -1485,12 +1536,18 @@ with tab_manage:
                 clear_edit_fields("image")
 
             # 页面上只有这个按钮会请求 AI；修改、确认、取消都不会重新调用模型
+            image_bytes = None
             if image_submit:
                 if uploaded is None:
                     st.error("请先选择一张图片")
                 elif uploaded.size > MAX_IMAGE_BYTES:
-                    st.error("图片超过 5MB，请压缩或裁剪后再上传。")
+                    st.error("图片超过 20MB，请压缩或裁剪后再上传。")
                 else:
+                    # 先在本地转成压缩后的 JPEG（含 HEIC 支持），失败不扣次数
+                    image_bytes = prepare_image(uploaded.getvalue())
+                    if image_bytes is None:
+                        st.error("图片读取失败，可能是格式不支持或文件损坏，请换一张或先截图再上传。")
+                if image_bytes is not None:
                     try:
                         with get_db() as _db:
                             quota.consume(_db, uid())
@@ -1502,10 +1559,7 @@ with tab_manage:
                     else:
                         try:
                             with st.spinner("AI 识别中…"):
-                                parsed = recognize_image(
-                                    uploaded.getvalue(),
-                                    uploaded.type or "image/jpeg",
-                                )
+                                parsed = recognize_image(image_bytes, "image/jpeg")
                             st.session_state["image_parsed"] = parsed
                             st.session_state["image_source_ref"] = image_ref
                             st.session_state["image_extract_failed"] = False
