@@ -19,7 +19,11 @@ def get_job(record_id, user_id):
     with SessionLocal() as db:
         package = (
             db.query(Package)
-            .filter(Package.id == record_id, Package.user_id == user_id)
+            .filter(
+                Package.id == record_id,
+                Package.user_id == user_id,
+                Package.deleted_at.is_(None),
+            )
             .first()
         )
         if package is None:

@@ -53,6 +53,9 @@ try:
         export_all_packages,
         list_users_with_stats,
         admin_overview,
+        list_deleted_packages,
+        restore_package,
+        VersionConflictError,
     )
     from schemas import (
         ParsedPackage,
@@ -918,14 +921,25 @@ with tab_pickup:
                                                         f"{duplicate.pickup_code}，未保存修改。"
                                                     )
                                                 else:
-                                                    update_package(
-                                                        db, uid(), pkg.id, **updated
-                                                    )
-                                                    flash(
-                                                        "success",
-                                                        f"已更新：{updated['pickup_code']}",
-                                                    )
-                                                    st.rerun()
+                                                    try:
+                                                        update_package(
+                                                            db,
+                                                            uid(),
+                                                            pkg.id,
+                                                            expected_version=pkg.version,
+                                                            **updated,
+                                                        )
+                                                    except VersionConflictError:
+                                                        st.warning(
+                                                            "这条记录刚刚被其他人修改过，"
+                                                            "请刷新页面查看最新内容后再改。"
+                                                        )
+                                                    else:
+                                                        flash(
+                                                            "success",
+                                                            f"已更新：{updated['pickup_code']}",
+                                                        )
+                                                        st.rerun()
 
                             with st.popover("删除"):
                                 st.write(f"确定删除「{pkg.pickup_code}」这条记录吗？")
@@ -1793,6 +1807,8 @@ if is_admin:
         with get_db() as db:
             overview = admin_overview(db)
             user_rows = list_users_with_stats(db)
+            deleted_rows = list_deleted_packages(db)
+        usernames = {user.id: user.username for user, _ in user_rows}
 
         col_users, col_packages, col_qa = st.columns(3)
         col_users.metric("用户数", overview["users"])
@@ -1837,6 +1853,38 @@ if is_admin:
                     st.error(problem)
                 else:
                     st.success(f"已重置 {target} 的密码，并解除其登录锁定。")
+
+        st.markdown("**最近删除**")
+        if not deleted_rows:
+            st.caption("暂无已删除的记录。用户删除的记录会保留在这里，可恢复。")
+        else:
+            st.dataframe(
+                [
+                    {
+                        "ID": p.id,
+                        "用户": usernames.get(p.user_id, str(p.user_id)),
+                        "驿站": p.station,
+                        "取件码": p.pickup_code,
+                        "删除时间": format_local(p.deleted_at),
+                    }
+                    for p in deleted_rows
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+            deleted_options = {
+                f"#{p.id} · {usernames.get(p.user_id, p.user_id)}"
+                f" · {p.station} · {p.pickup_code}": p.id
+                for p in deleted_rows
+            }
+            with st.form("admin_restore_package"):
+                restore_target = st.selectbox("选择要恢复的记录", list(deleted_options))
+                restore_submit = st.form_submit_button("恢复记录")
+            if restore_submit:
+                with get_db() as db:
+                    restore_package(db, deleted_options[restore_target])
+                flash("success", "已恢复该记录")
+                st.rerun()
 
         st.markdown("**全量备份**")
         st.caption("导出所有用户的所有包裹，带“用户”列，仅管理员可用。")

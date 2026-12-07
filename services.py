@@ -68,6 +68,10 @@ class ModelCallError(Exception):
     """调用 AI 或解析其返回内容失败（区别于“格式不合格”）"""
 
 
+class VersionConflictError(Exception):
+    """编辑所基于的版本已被其他人修改，需要刷新后重试。"""
+
+
 def request_model(messages: list[dict], model_name: str = text_model) -> str:
     """发送一次对话请求，返回 AI 的原始文本；失败统一抛 ModelCallError。"""
     try:
@@ -232,6 +236,7 @@ def find_duplicate(
         Package.user_id == user_id,
         Package.tracking_number == tracking_number,
         Package.pickup_code == pickup_code,
+        Package.deleted_at.is_(None),
     )
     if exclude_id is not None:
         query = query.filter(Package.id != exclude_id)
@@ -280,10 +285,16 @@ def import_packages(db: Session, user_id: int, rows: list[dict]) -> dict:
     """
     validate_rows(rows)
     try:
-        before = db.query(Package).filter(Package.user_id == user_id).count()
+        before = (
+            db.query(Package)
+            .filter(Package.user_id == user_id, Package.deleted_at.is_(None))
+            .count()
+        )
         seen = {
             tuple(getattr(pkg, name) for name in IMPORT_FIELDS)
-            for pkg in db.query(Package).filter(Package.user_id == user_id).all()
+            for pkg in db.query(Package)
+            .filter(Package.user_id == user_id, Package.deleted_at.is_(None))
+            .all()
         }
         added = 0
         skipped = 0
@@ -304,7 +315,11 @@ def import_packages(db: Session, user_id: int, rows: list[dict]) -> dict:
             added += 1
 
         db.flush()
-        after = db.query(Package).filter(Package.user_id == user_id).count()
+        after = (
+            db.query(Package)
+            .filter(Package.user_id == user_id, Package.deleted_at.is_(None))
+            .count()
+        )
         db.commit()
     except Exception:
         db.rollback()
@@ -329,7 +344,9 @@ def list_packages(
 
     排序加 id 兜底，避免入库时间相同导致翻页重复或漏项。
     """
-    query = db.query(Package).filter(Package.user_id == user_id)
+    query = db.query(Package).filter(
+        Package.user_id == user_id, Package.deleted_at.is_(None)
+    )
     query = query.order_by(Package.created_at.desc(), Package.id.desc())
     if status:
         query = query.filter(Package.status == status)
@@ -342,7 +359,9 @@ def list_packages(
 
 def count_packages(db: Session, user_id: int, status: str | None = None) -> int:
     """统计某个用户的包裹总数，可按状态过滤。"""
-    query = db.query(Package).filter(Package.user_id == user_id)
+    query = db.query(Package).filter(
+        Package.user_id == user_id, Package.deleted_at.is_(None)
+    )
     if status:
         query = query.filter(Package.status == status)
     return query.count()
@@ -417,6 +436,7 @@ def list_users_with_stats(db: Session) -> list[tuple[User, int]]:
     users = db.query(User).order_by(User.id).all()
     counts = dict(
         db.query(Package.user_id, func.count(Package.id))
+        .filter(Package.deleted_at.is_(None))
         .group_by(Package.user_id)
         .all()
     )
@@ -424,19 +444,48 @@ def list_users_with_stats(db: Session) -> list[tuple[User, int]]:
 
 
 def admin_overview(db: Session) -> dict[str, int]:
-    """管理员首页的三个总数。"""
+    """管理员首页的三个总数（包裹不含已删除）。"""
     return {
         "users": db.query(User).count(),
-        "packages": db.query(Package).count(),
+        "packages": db.query(Package).filter(Package.deleted_at.is_(None)).count(),
         "qa": db.query(QAHistory).count(),
     }
 
 
 def export_all_packages(db: Session) -> bytes:
-    """管理员全量备份：所有用户的所有包裹，带用户名列。"""
+    """管理员全量备份：所有用户未删除的包裹，带用户名列。"""
     users = {user.id: user.username for user in db.query(User).all()}
-    packages = db.query(Package).order_by(Package.user_id, Package.id).all()
+    packages = (
+        db.query(Package)
+        .filter(Package.deleted_at.is_(None))
+        .order_by(Package.user_id, Package.id)
+        .all()
+    )
     return build_packages_excel(packages, username_map=users)
+
+
+def list_deleted_packages(db: Session) -> list[Package]:
+    """管理员用：所有用户已软删除的记录，最近删除的在前。"""
+    return (
+        db.query(Package)
+        .filter(Package.deleted_at.is_not(None))
+        .order_by(Package.deleted_at.desc(), Package.id.desc())
+        .all()
+    )
+
+
+def restore_package(db: Session, package_id: int) -> bool:
+    """管理员恢复一条软删除记录；恢复后回到原用户的历史资料里。"""
+    updated = (
+        db.query(Package)
+        .filter(Package.id == package_id, Package.deleted_at.is_not(None))
+        .update(
+            {"deleted_at": None, "version": Package.version + 1},
+            synchronize_session=False,
+        )
+    )
+    db.commit()
+    return updated > 0
 
 
 def search_packages(
@@ -448,7 +497,9 @@ def search_packages(
     if not keyword and not station:
         return []
 
-    query = db.query(Package).filter(Package.user_id == user_id)
+    query = db.query(Package).filter(
+        Package.user_id == user_id, Package.deleted_at.is_(None)
+    )
     if keyword:
         fields = (
             Package.tracking_number,
@@ -466,10 +517,14 @@ def search_packages(
 
 
 def get_package(db: Session, user_id: int, package_id: int) -> Package | None:
-    """按 ID 查本人单条记录；查别人的 id 一律当作不存在"""
+    """按 ID 查本人单条记录；别人的或已删除的 id 一律当作不存在"""
     return (
         db.query(Package)
-        .filter(Package.id == package_id, Package.user_id == user_id)
+        .filter(
+            Package.id == package_id,
+            Package.user_id == user_id,
+            Package.deleted_at.is_(None),
+        )
         .first()
     )
 
@@ -480,34 +535,70 @@ def complete_package(db: Session, user_id: int, package_id: int) -> Package | No
     if pkg and pkg.status == STATUS_PENDING:
         pkg.status = STATUS_COMPLETED
         pkg.completed_at = datetime.utcnow()
+        pkg.version = (pkg.version or 1) + 1
         db.commit()
         db.refresh(pkg)
     return pkg
 
 
-def update_package(db: Session, user_id: int, package_id: int, **kwargs) -> Package | None:
-    """编辑本人包裹信息（只更新非 None 字段）"""
+def update_package(
+    db: Session,
+    user_id: int,
+    package_id: int,
+    expected_version: int | None = None,
+    **kwargs,
+) -> Package | None:
+    """编辑本人包裹（只更新非 None 字段）。
+
+    expected_version 用于并发校验：版本已被别人改过就抛 VersionConflictError，
+    避免后保存的人悄悄覆盖先保存的修改。
+    """
     pkg = get_package(db, user_id, package_id)
     if not pkg:
         return None
-    for key, value in kwargs.items():
-        if key in ("id", "user_id"):
-            continue  # 归属关系不允许通过编辑接口修改
-        if value is not None and hasattr(pkg, key):
-            setattr(pkg, key, value)
+
+    values = {
+        key: value
+        for key, value in kwargs.items()
+        if key not in ("id", "user_id", "deleted_at", "version")
+        and value is not None
+        and hasattr(pkg, key)
+    }
+    query = db.query(Package).filter(
+        Package.id == package_id,
+        Package.user_id == user_id,
+        Package.deleted_at.is_(None),
+    )
+    if expected_version is not None:
+        query = query.filter(Package.version == expected_version)
+
+    updated = query.update(
+        {**values, "version": Package.version + 1},
+        synchronize_session=False,
+    )
     db.commit()
-    db.refresh(pkg)
-    return pkg
+    if updated == 0:
+        raise VersionConflictError()
+    db.expire_all()
+    return db.get(Package, package_id)
 
 
 def delete_package(db: Session, user_id: int, package_id: int) -> bool:
-    """删除本人一条记录"""
-    pkg = get_package(db, user_id, package_id)
-    if pkg:
-        db.delete(pkg)
-        db.commit()
-        return True
-    return False
+    """软删除本人一条记录；数据仍保留，管理员可在后台恢复。"""
+    updated = (
+        db.query(Package)
+        .filter(
+            Package.id == package_id,
+            Package.user_id == user_id,
+            Package.deleted_at.is_(None),
+        )
+        .update(
+            {"deleted_at": datetime.utcnow(), "version": Package.version + 1},
+            synchronize_session=False,
+        )
+    )
+    db.commit()
+    return updated > 0
 
 
 def save_qa_history(

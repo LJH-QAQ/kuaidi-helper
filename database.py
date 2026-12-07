@@ -18,6 +18,8 @@ from sqlalchemy import (
     DateTime,
     Text,
     UniqueConstraint,
+    inspect,
+    text,
 )
 from sqlalchemy.orm import sessionmaker, declarative_base
 
@@ -115,6 +117,10 @@ class Package(Base):
 
     created_at = Column(DateTime, default=datetime.utcnow, comment="记录创建时间")
     completed_at = Column(DateTime, nullable=True, comment="取件完成时间")
+    deleted_at = Column(DateTime, nullable=True, index=True, comment="删除时间；为空表示未删除")
+    version = Column(
+        Integer, nullable=False, default=1, server_default="1", comment="并发版本号"
+    )
 
 
 class QAHistory(Base):
@@ -132,6 +138,27 @@ class QAHistory(Base):
     created_at = Column(DateTime, default=datetime.utcnow, comment="记录创建时间")
 
 
+def _ensure_package_columns() -> None:
+    """给已存在的 packages 表补列；create_all 不会修改老表结构。"""
+    inspector = inspect(engine)
+    if "packages" not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns("packages")}
+    statements = []
+    if "deleted_at" not in columns:
+        statements.append("ALTER TABLE packages ADD COLUMN deleted_at TIMESTAMP")
+    if "version" not in columns:
+        statements.append(
+            "ALTER TABLE packages ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
+        )
+    if not statements:
+        return
+    with engine.begin() as conn:
+        for statement in statements:
+            conn.execute(text(statement))
+
+
 def init_db():
-    """建表（首次运行或模型变更时调用）"""
+    """建表，并补齐老表缺少的列（首次运行或模型变更时调用）"""
     Base.metadata.create_all(bind=engine)
+    _ensure_package_columns()
