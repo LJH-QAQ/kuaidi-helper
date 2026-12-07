@@ -97,18 +97,6 @@ class LoginAttempt(Base):
     locked_until = Column(DateTime, nullable=True, comment="锁定截止时间（UTC）")
 
 
-class InviteCode(Base):
-    """一次性邀请码：每个码只能成功注册一个账号，用完即失效。"""
-    __tablename__ = "invite_codes"
-
-    id = Column(Integer, primary_key=True, index=True)
-    code = Column(String(32), unique=True, nullable=False, index=True, comment="随机邀请码")
-    created_by = Column(Integer, nullable=True, comment="生成该码的管理员 id")
-    used_by = Column(Integer, nullable=True, index=True, comment="使用该码注册的用户 id")
-    created_at = Column(DateTime, default=datetime.utcnow, comment="生成时间")
-    used_at = Column(DateTime, nullable=True, comment="使用时间")
-
-
 class AIUsage(Base):
     """每用户每日 AI 调用计数：user_id + day 唯一，用于限额。"""
     __tablename__ = "ai_usage"
