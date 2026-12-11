@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from core.excel_importer import IMPORT_FIELDS, validate_rows
 from core.models import validate_result
 from core.prompts import SMS_PARSE_PROMPT, VISION_PARSE_PROMPT
-from database import Package, QAHistory, User
+from database import AIUsage, LoginAttempt, Package, QAHistory, User
 from schemas import (
     ParsedPackage,
     PackageResponse,
@@ -522,6 +522,31 @@ def export_all_packages(db: Session) -> bytes:
         .all()
     )
     return build_packages_excel(packages, username_map=users)
+
+
+def delete_user_and_data(db: Session, user_id: int) -> bool:
+    """管理员彻底删除一个账号及其全部数据（包裹、问答、配额、登录失败记录）。
+
+    用于给同学一个退出途径；删除后无法恢复，调用方必须先做二次确认。
+    """
+    user = db.get(User, user_id)
+    if user is None:
+        return False
+    db.query(Package).filter(Package.user_id == user_id).delete(
+        synchronize_session=False
+    )
+    db.query(QAHistory).filter(QAHistory.user_id == user_id).delete(
+        synchronize_session=False
+    )
+    db.query(AIUsage).filter(AIUsage.user_id == user_id).delete(
+        synchronize_session=False
+    )
+    db.query(LoginAttempt).filter(LoginAttempt.username == user.username).delete(
+        synchronize_session=False
+    )
+    db.delete(user)
+    db.commit()
+    return True
 
 
 def list_deleted_packages(db: Session) -> list[Package]:

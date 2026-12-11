@@ -66,6 +66,7 @@ try:
         export_all_packages,
         list_users_with_stats,
         admin_overview,
+        delete_user_and_data,
         list_deleted_packages,
         restore_package,
         VersionConflictError,
@@ -2027,6 +2028,37 @@ if is_admin:
                     st.error(problem)
                 else:
                     st.success(f"已重置 {target} 的密码，并解除其登录锁定。")
+
+        st.markdown("**删除账号及其数据**")
+        st.caption(
+            "用于给同学一个退出途径：会永久删除该账号的包裹、问答、AI 用量和登录记录，"
+            "删除后无法恢复。"
+        )
+        deletable = {
+            f"#{user.id} · {user.username}": user.id
+            for user, _ in user_rows
+            if user.id != current_user.id
+        }
+        if not deletable:
+            st.caption("暂无可删除的其他账号。")
+        else:
+            with st.form("admin_delete_user"):
+                delete_target = st.selectbox("选择要删除的账号", list(deletable))
+                confirm_name = st.text_input("输入该账号的用户名确认删除")
+                delete_submit = st.form_submit_button("永久删除")
+            if delete_submit:
+                target_id = deletable[delete_target]
+                expected = usernames.get(target_id, "")
+                if confirm_name.strip() != expected:
+                    st.error("用户名不匹配，未删除。请完整输入要删除账号的用户名。")
+                else:
+                    with get_db() as db:
+                        deleted = delete_user_and_data(db, target_id)
+                    if deleted:
+                        flash("success", f"已删除账号 {expected} 及其全部数据")
+                        st.rerun()
+                    else:
+                        st.error("账号不存在或已被删除。")
 
         st.markdown("**最近删除**")
         if not deleted_rows:

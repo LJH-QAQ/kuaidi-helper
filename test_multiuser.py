@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 
 import core.qa as qa
 from core import auth, quota
-from database import Base, LoginAttempt, Package, SessionLocal, User
+from database import AIUsage, Base, LoginAttempt, Package, QAHistory, SessionLocal, User
 from services import (
     VersionConflictError,
     admin_overview,
@@ -21,6 +21,7 @@ from services import (
     count_packages,
     create_package,
     delete_package,
+    delete_user_and_data,
     export_all_packages,
     get_package,
     list_deleted_packages,
@@ -362,6 +363,50 @@ class AdminTests(DbTestCase):
                 user.username: count for user, count in list_users_with_stats(db)
             }
             self.assertEqual(stats, {"boss": 1, "bob": 1})
+
+    def test_delete_user_removes_account_and_all_data(self):
+        admin = self.make_user("boss", "admin123")
+        bob = self.make_user("bob", "bob12345", invite="class-code")
+        self.make_package(bob.id, "SF-BOB", "驿站A", "B-1")
+        self.make_package(admin.id, "SF-BOSS", "驿站B", "A-1")
+
+        with self.Session() as db:
+            quota.consume(db, bob.id)
+            db.add(
+                QAHistory(
+                    user_id=bob.id,
+                    package_id=1,
+                    question="到哪了",
+                    answer="驿站A",
+                    evidence="[]",
+                )
+            )
+            db.commit()
+            auth.register_login_failure(db, "bob")
+
+            self.assertTrue(delete_user_and_data(db, bob.id))
+            self.assertIsNone(db.get(User, bob.id))
+            self.assertEqual(
+                db.query(Package).filter(Package.user_id == bob.id).count(), 0
+            )
+            self.assertEqual(
+                db.query(QAHistory).filter(QAHistory.user_id == bob.id).count(), 0
+            )
+            self.assertEqual(
+                db.query(AIUsage).filter(AIUsage.user_id == bob.id).count(), 0
+            )
+            self.assertEqual(
+                db.query(LoginAttempt)
+                .filter(LoginAttempt.username == "bob")
+                .count(),
+                0,
+            )
+            # 其他用户的数据不受影响
+            self.assertIsNotNone(db.get(User, admin.id))
+            self.assertEqual(count_packages(db, admin.id), 1)
+
+            # 重复删除返回 False
+            self.assertFalse(delete_user_and_data(db, bob.id))
 
     def test_same_student_can_register_more_accounts_directly(self):
         admin = self.make_user("boss", "admin123")
