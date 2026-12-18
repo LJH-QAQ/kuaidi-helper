@@ -2032,7 +2032,7 @@ if is_admin:
         st.markdown("**删除账号及其数据**")
         st.caption(
             "用于给同学一个退出途径：会永久删除该账号的包裹、问答、AI 用量和登录记录，"
-            "删除后无法恢复。"
+            "删除后无法恢复。操作时需输入管理员代码（环境变量 ADMIN_CODE）确认。"
         )
         deletable = {
             f"#{user.id} · {user.username}": user.id
@@ -2044,13 +2044,18 @@ if is_admin:
         else:
             with st.form("admin_delete_user"):
                 delete_target = st.selectbox("选择要删除的账号", list(deletable))
-                confirm_name = st.text_input("输入该账号的用户名确认删除")
+                admin_code_input = st.text_input(
+                    "输入管理员代码确认删除", type="password"
+                )
                 delete_submit = st.form_submit_button("永久删除")
             if delete_submit:
                 target_id = deletable[delete_target]
                 expected = usernames.get(target_id, "")
-                if confirm_name.strip() != expected:
-                    st.error("用户名不匹配，未删除。请完整输入要删除账号的用户名。")
+                configured_code = os.environ.get("ADMIN_CODE", "").strip()
+                if not configured_code:
+                    st.error("尚未配置管理员代码（ADMIN_CODE），无法删除账号。")
+                elif admin_code_input.strip() != configured_code:
+                    st.error("管理员代码不正确，未删除。")
                 else:
                     with get_db() as db:
                         deleted = delete_user_and_data(db, target_id)
